@@ -6,8 +6,8 @@ is ``p_onset >= a AND p_post >= b`` (b = 0: onset alone decides), where
 within the lead. Everything else about the rule is unchanged, so the claims
 under test are:
 
-1. the engine's one predicate is the AND rule, and persistence, re-arm and
-   the all-clear follow it; a missing ``p_onset`` falls back to the single
+1. the engine's one predicate is the AND rule, and persistence and re-arm
+   follow it, while the all-clear asks about rain itself; a missing ``p_onset`` falls back to the single
    threshold and is counted;
 2. the two model slots refuse each other's documents;
 3. the cycle scores ``p_onset`` on the same rows and writes the column;
@@ -158,14 +158,89 @@ class TestEngine:
             state = _step(state, _obs(i, p_post=0.9, p_onset=0.1)).state
         assert _step(state, _obs(11, p_post=0.9, p_onset=0.9)).action == "notify"
 
-    def test_the_all_clear_follows_the_rule(self) -> None:
-        state = _step(INITIAL_STATE, _obs(0, p_post=0.9, p_onset=0.9)).state
-        first = _step(state, _obs(1, p_post=0.9, p_onset=0.1))
-        assert first.action == "none"
-        second = _step(first.state, _obs(2, p_post=0.9, p_onset=0.1))
-        # Two readings where the rule is not satisfied, though p_post alone
-        # would still read 90 %: retracted.
-        assert second.action == "all_clear"
+    # -- the all-clear asks about RAIN, not about onset --------------------
+
+    @staticmethod
+    def _after_push(*readings, **rule):
+        """Push at frame 0, then feed ``(p_post, p_onset, extra)`` frames."""
+        state = _step(INITIAL_STATE, _obs(0, p_post=0.9, p_onset=0.9), **rule).state
+        assert state.notified is True
+        actions = []
+        for i, (p_post, p_onset, extra) in enumerate(readings, start=1):
+            decision = _step(
+                state, _obs(i, p_post=p_post, p_onset=p_onset, **extra), **rule,
+            )
+            state = decision.state
+            actions.append(decision.action)
+        return actions, state
+
+    def test_no_all_clear_while_rain_is_still_likely(self) -> None:
+        """The 2026-09-26 bug: onset collapses, P(rain) stays at 90 %."""
+        actions, state = self._after_push(*[(0.9, 0.1, {})] * 5)
+        assert actions == ["none"] * 5
+        assert state.below_streak == 0
+
+    def test_all_clear_when_p_rain_itself_is_below_the_single_threshold(self):
+        # Exactly at the single threshold is not below it.
+        actions, _ = self._after_push(*[(0.45, 0.1, {})] * 3)
+        assert "all_clear" not in actions
+        actions, _ = self._after_push(*[(0.44, 0.1, {})] * 2)
+        assert actions == ["none", "all_clear"]
+
+    def test_onset_only_lead_uses_the_single_threshold_too(self) -> None:
+        # b = 0 (20 min): "p_post below b" could never be true.
+        actions, _ = self._after_push(*[(0.9, 0.1, {})] * 3, b=0)
+        assert "all_clear" not in actions
+        actions, _ = self._after_push(*[(0.2, 0.1, {})] * 2, b=0)
+        assert actions == ["none", "all_clear"]
+
+    def test_a_reading_that_still_meets_the_rule_is_not_clear(self) -> None:
+        # Both halves met, P(rain) under the single threshold: the rule
+        # would warn on this frame, so it cannot also retract.
+        actions, _ = self._after_push(*[(0.40, 0.30, {})] * 3)
+        assert "all_clear" not in actions
+
+    @pytest.mark.parametrize("rain", [
+        {"observed_mm_h": 0.5}, {"eta_min": 1.0},
+    ])
+    def test_rain_at_the_point_ends_the_all_clear_for_good(self, rain) -> None:
+        # The warning came true. Neither the rain nor the dry frames after
+        # it may say "no longer expected".
+        dry = (0.1, 0.05, {})
+        actions, state = self._after_push(dry, (0.1, 0.05, rain), dry, dry, dry)
+        assert "all_clear" not in actions
+        assert state.notified is False and state.armed is False
+
+    def test_the_arming_is_the_same_with_the_all_clear_on_and_off(self) -> None:
+        import random
+
+        rng = random.Random(3)
+        frames = [
+            _obs(
+                i, p_post=rng.random(), p_onset=rng.random() * 0.5,
+                observed_mm_h=rng.choice([0.0, 0.0, 0.0, 1.0]),
+            )
+            for i in range(600)
+        ]
+        runs = {}
+        for on in (True, False):
+            state, out = INITIAL_STATE, []
+            for obs in frames:
+                decision = evaluate(
+                    state, obs, threshold_pct=35, quiet=None, tz="UTC",
+                    now_utc=obs.radar_ts_utc,
+                    rules=Rules(allclear_enabled=on),
+                    onset_threshold_pct=26, single_threshold_pct=45,
+                )
+                state = decision.state
+                out.append((
+                    "none" if decision.action == "all_clear" else decision.action,
+                    state.armed, state.streak, state.below_since_utc,
+                ))
+                if decision.action == "all_clear":
+                    assert obs.observed_mm_h < 0.5 and obs.p_post < 0.45
+            runs[on] = out
+        assert runs[True] == runs[False]
 
 
 # ---------------------------------------------------------------------------

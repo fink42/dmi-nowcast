@@ -1067,6 +1067,21 @@ def test_no_all_clear_after_already_raining() -> None:
     assert "all_clear" not in later
 
 
+def test_no_all_clear_once_the_rain_has_arrived() -> None:
+    """Single-threshold rule: the shower came and went, nothing to retract."""
+    _, states, _ = _drive([0.9, 0.9], rules=ALLCLEAR)
+    actions, wet, _ = _drive(
+        [0.9], rules=ALLCLEAR, state=states[-1], observed=2.0,
+        base=T0 + 2 * CADENCE,
+    )
+    assert actions == ["none"]
+    assert wet[-1].notified is False and wet[-1].armed is False
+    later, _, _ = _drive(
+        [0.1, 0.1, 0.1], rules=ALLCLEAR, state=wet[-1], base=T0 + 3 * CADENCE,
+    )
+    assert "all_clear" not in later
+
+
 def test_quiet_hours_do_not_defer_an_all_clear() -> None:
     # Pushed before the window, then the window covers the dry frames.
     _, states, _ = _drive([0.9, 0.9], rules=ALLCLEAR)

@@ -51,8 +51,9 @@ horizon, and takes the timing from ``push.*`` so the measurement and the
 service cannot drift apart again.
 
 **The all-clear (2026-09-23).** After a warning has been pushed, the
-subscription stays disarmed until the re-arm. If, inside that window, the
-decision probability sits BELOW the subscriber's threshold on
+subscription stays disarmed until the re-arm. If, inside that window, rain
+has not reached the point and P(rain within the horizon) sits BELOW the
+horizon's single threshold on
 :data:`DEFAULT_ALLCLEAR_READINGS` consecutive radar observations, the
 service sends ONE silent replacement notification ("rain no longer
 expected") under the same tag, so it replaces the warning on the device
@@ -67,6 +68,21 @@ alarm it retracts. With two consecutive readings the 272-day replay
 (``scripts/eta_revision_study.py``) retracts 32–57 % of the false alarms
 (by horizon) and is wrong — rain arrived after the all-clear — on only
 0.4–3.4 % of the hits: about 30 right retractions for every wrong one.
+
+**What counts as a reading (2026-12-22).** That study ran on the
+single-threshold rule, where "the push rule is not met" and "rain is
+unlikely" are the same statement. The onset AND rule (S11, 2026-09-26)
+pulled them apart: P(rain STARTS) collapses once rain has started, so the
+all-clear counted falling rain as "no longer expected". On the same
+272-day replay 57–63 % of all-clears then fell on a frame with rain at the
+point; on the live station scoreboard, about half. Two conditions fix it (``push.engine.is_clear`` /
+``is_raining``): P(rain) itself must be below the lead's single threshold,
+and the first raining frame after the push ends the all-clear for that
+warning. Replayed over 20/30/45/60 min: no all-clear with rain at the
+point, 4,404 right against 134 wrong (33 to 1), retracting 13–18 % of the
+false alarms. The share is lower than the 32–57 % above because most
+warnings the GAUGE grades false did see radar rain at the point, and
+those are no longer retracted.
 
 Changed the same way as the two numbers above: here, overridden only by
 ``push.allclear_enabled`` / ``push.allclear_readings`` in the sidecar
@@ -98,8 +114,9 @@ DEFAULT_REARM_AFTER_MIN = 60
 #: Whether a pushed warning may be retracted by a silent all-clear.
 DEFAULT_ALLCLEAR_ENABLED = True
 
-#: Consecutive below-threshold radar observations, after a push and
-#: before the re-arm, that trigger the one all-clear. Observations with no
+#: Consecutive radar observations with rain unlikely (``push.engine.
+#: is_clear``), after a push and before the re-arm or the first rain at the
+#: point, that trigger the one all-clear. Observations with no
 #: probability (nodata, off coverage) neither count nor break the run —
 #: exactly as the replay study skipped them.
 DEFAULT_ALLCLEAR_READINGS = 2

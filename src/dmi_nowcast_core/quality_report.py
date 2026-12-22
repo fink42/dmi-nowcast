@@ -1544,6 +1544,7 @@ def _score_decisions(
             "all_clears": int(pooled["all_clears"]),
             "all_clears_right": int(pooled["all_clears_right"]),
             "all_clears_wrong": int(pooled["all_clears_wrong"]),
+            "all_clears_after_onset": int(pooled["all_clears_after_onset"]),
             "all_clear_median_min": (
                 None if median is None else _round(float(median), 1)
             ),
@@ -2005,7 +2006,13 @@ _SERVED_RULE_SOURCE_COUNTS = _SERVED_RULE_NUMBERS[-6:]
 #: The all-clear's graded counts in ``methods.subscriber_rule`` (additive;
 #: the client ignores them). Counts are integers; the median is minutes
 #: from push to all-clear, null when there was none.
-_ALL_CLEAR_COUNTS = ("all_clears", "all_clears_right", "all_clears_wrong")
+#: ``after_onset`` is published because it is the count that would have
+#: shown the 2026-09-26 bug (all-clears sent into falling rain): a warning
+#: that came true should almost never be retracted afterwards.
+_ALL_CLEAR_COUNTS = (
+    "all_clears", "all_clears_right", "all_clears_wrong",
+    "all_clears_after_onset",
+)
 _ALL_CLEAR_MEDIAN = "all_clear_median_min"
 _SERVED_RULE_WORDS = ("threshold_source", "probability", "scored")
 
@@ -3125,7 +3132,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             add(
                 f"- All-clears: {cleared} warning(s) retracted — "
                 f"{rule.get('all_clears_right', 0)} right (a false alarm), "
-                f"{rule.get('all_clears_wrong', 0)} wrong (rain followed)"
+                f"{rule.get('all_clears_wrong', 0)} wrong (rain followed), "
+                f"{rule.get('all_clears_after_onset', 0)} after the rain "
+                "had come"
                 + (
                     f"; median {median:.0f} min after the warning"
                     if isinstance(median, (int, float))

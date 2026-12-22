@@ -2598,6 +2598,7 @@ class TestAllClearBlock:
         assert rule["all_clears"] == 3
         assert rule["all_clears_right"] == 1
         assert rule["all_clears_wrong"] == 1
+        assert rule["all_clears_after_onset"] == 1
         # Push → all-clear: 40, 20, 20 minutes.
         assert rule["all_clear_median_min"] == pytest.approx(20.0)
         # Reported, not scored: the warnings grade exactly as without it.

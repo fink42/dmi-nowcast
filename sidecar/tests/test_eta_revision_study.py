@@ -230,8 +230,8 @@ def test_all_clear_right_on_the_false_alarm_wrong_before_an_onset():
     Where the study found two consecutive rows below the threshold before
     the onset (hits) or inside the window (false alarms), the engine
     issues an all-clear at the second of them, and the scorer grades it
-    ``wrong`` / ``right`` accordingly; where the study found none, the
-    engine's all-clear (if any) comes after the onset.
+    ``wrong`` / ``right`` accordingly; where the study found none, there is
+    no all-clear, least of all after the rain has come.
     """
     res = {
         "A": (_run()["A"][LEAD], _graded(STATION_A, ONSETS_A)),
@@ -241,11 +241,11 @@ def test_all_clear_right_on_the_false_alarm_wrong_before_an_onset():
         ),
     }
     # A: the hit's dip is one row, so no strict reversal before the onset;
-    # the engine's all-clear comes once the rain has passed.
+    # and once the rain has arrived there is nothing left to retract.
     study_a, scored_a = res["A"]
     hit, fa = scored_a.warnings
     assert study_a["warnings"][0]["first_below2_min"] is None
-    assert hit.outcome == "hit" and hit.all_clear == "after_onset"
+    assert hit.outcome == "hit" and hit.all_clear is None
     # The false alarm: strict reversal at +20, all-clear right at +20.
     assert study_a["warnings"][1]["first_below2_min"] == pytest.approx(20.0)
     assert fa.outcome == "false_alarm" and fa.all_clear == "right"
@@ -260,10 +260,10 @@ def test_all_clear_right_on_the_false_alarm_wrong_before_an_onset():
     assert (c_hit.onset_utc - c_hit.all_clear_utc).total_seconds() / 60 == pytest.approx(15.0)
 
     pooled = pooled_summary([scored_a, scored_c])
-    assert pooled["all_clears"] == 3
+    assert pooled["all_clears"] == 2
     assert pooled["all_clears_right"] == 1
     assert pooled["all_clears_wrong"] == 1
-    assert pooled["all_clears_after_onset"] == 1
+    assert pooled["all_clears_after_onset"] == 0
     # The study's counts for the strict rule: FA reversed 1, hits reversed 1.
     strict_fa = sum(
         1 for s, _ in res.values() for w in s["warnings"]

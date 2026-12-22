@@ -43,12 +43,19 @@ The contract mirrors the Home Assistant integration:
   were exactly that.
 - **the all-clear retracts a pushed warning, once.** While disarmed after
   a ``notify`` (never after an "already raining" consumption — nothing
-  was sent), consecutive observations whose decision probability is
-  below the threshold are counted; the ``rules.allclear_readings``-th
-  (two as shipped, ``dmi_nowcast_core.push_rules``) returns
-  ``"all_clear"`` and marks it sent. An over-threshold observation resets
-  the count, as it restarts the dry clock; an observation with no
-  probability neither counts nor resets it. After an all-clear nothing
+  was sent), consecutive observations on which rain itself has become
+  unlikely (:func:`is_clear`) are counted; the
+  ``rules.allclear_readings``-th (two as shipped,
+  ``dmi_nowcast_core.push_rules``) returns ``"all_clear"`` and marks it
+  sent. Any other observation resets the count; one with no probability
+  neither counts nor resets it. "Unlikely" is P(rain) below the lead's
+  SINGLE threshold, not merely "the push rule is not met": on the onset
+  AND rule those differ exactly when it is raining, because P(rain
+  STARTS) collapses once rain has started.
+- **rain at the point ends the all-clear.** The first observation after
+  the push that is "already raining" (the same test as above) means the
+  warning came true, so there is nothing left to retract: ``notified`` is
+  cleared and no all-clear can follow it, during the rain or after it. After an all-clear nothing
   more happens until the re-arm, and the re-arm itself is untouched: the
   all-clear changes no arming decision, so every notify the machine
   makes is the one it made before the all-clear existed. Quiet hours do
@@ -72,10 +79,10 @@ Since S11 a lead may be on the **onset AND rule** instead: fire when
 ``p_onset`` is the onset-target model's probability that rain STARTS within
 the lead (``Observation.p_onset``). ``threshold_pct`` may then be 0 —
 onset alone decides. An observation with no ``p_onset`` falls back to the
-single-threshold rule at ``single_threshold_pct``. Everything downstream of
-"is this observation over?" — persistence, re-arm, quiet hours, already
-raining, the all-clear — reads the same one boolean, so it follows the
-rule unchanged (:func:`is_over`).
+single-threshold rule at ``single_threshold_pct``. Everything about ARMING
+— persistence, re-arm, quiet hours, already raining — reads the same one
+boolean, so it follows the rule unchanged (:func:`is_over`). The all-clear
+does not: it asks about rain, not about onset (:func:`is_clear`).
 
 Timestamps are UTC everywhere; the subscriber's IANA time zone is used
 for exactly one thing, the quiet-hours comparison.
@@ -108,6 +115,8 @@ __all__ = [
     "in_quiet_hours",
     "evaluate",
     "is_over",
+    "is_clear",
+    "is_raining",
 ]
 
 
@@ -130,10 +139,11 @@ class SubState:
     # The all-clear's memory. Additive with defaults, so a state stored
     # before it existed loads unchanged — and, lacking ``notified``, can
     # never retract a push it has no record of.
-    #: Disarmed because a warning was PUSHED (``notify``), as opposed to
-    #: armed, or disarmed by an "already raining" consumption.
+    #: Disarmed because a warning was PUSHED (``notify``) that rain has not
+    #: yet borne out, as opposed to armed, or disarmed by an "already
+    #: raining" consumption. Cleared by the first raining observation.
     notified: bool = False
-    #: Consecutive below-threshold observations since the push.
+    #: Consecutive :func:`is_clear` observations since the push.
     below_streak: int = 0
     #: The one all-clear for this push has been issued.
     all_clear_sent: bool = False
@@ -241,7 +251,7 @@ class Rules:
     #: Retract a pushed warning with one silent all-clear (see module
     #: docstring). Defaults in :mod:`dmi_nowcast_core.push_rules`.
     allclear_enabled: bool = DEFAULT_ALLCLEAR_ENABLED
-    #: Consecutive below-threshold observations after the push that
+    #: Consecutive :func:`is_clear` observations after the push that
     #: trigger it.
     allclear_readings: int = DEFAULT_ALLCLEAR_READINGS
 
@@ -342,6 +352,45 @@ def is_over(
     return obs.p_onset >= onset_threshold_pct / 100 and p >= threshold_pct / 100
 
 
+def is_clear(
+    obs: Observation,
+    threshold_pct: int,
+    onset_threshold_pct: int | None = None,
+    single_threshold_pct: int | None = None,
+) -> bool:
+    """Does this observation count towards the all-clear?
+
+    The push rule is not met AND P(rain within the lead) is below the
+    lead's single threshold. On the single-threshold rule the two say the
+    same thing. On the onset AND rule the second is what makes "rain no
+    longer expected" true: ``p_onset`` alone falls as soon as rain has
+    started, and between S11 (2026-09-26) and this function about half of
+    all all-clears were sent into falling rain because of it. No
+    ``p_decision`` is no evidence and never clear.
+    """
+    p = obs.p_decision
+    if p is None:
+        return False
+    single = (
+        threshold_pct
+        if onset_threshold_pct is None or single_threshold_pct is None
+        else single_threshold_pct
+    )
+    return p < single / 100 and not is_over(
+        obs, threshold_pct, onset_threshold_pct, single_threshold_pct,
+    )
+
+
+def is_raining(obs: Observation, rules: Rules) -> bool:
+    """Is the rain already at the point: due this minute, or measured?"""
+    return (
+        obs.eta_min is not None and obs.eta_min <= rules.raining_now_eta_min
+    ) or (
+        obs.observed_mm_h is not None
+        and obs.observed_mm_h >= rules.raining_now_mm_h
+    )
+
+
 def evaluate(
     state: SubState,
     obs: Observation,
@@ -414,22 +463,25 @@ def evaluate(
         if not rearmed:
             # The spell is still too short: an over-threshold observation
             # restarts the dry clock, a dry one starts or keeps it.
+            notified = state.notified
             below_streak = state.below_streak
             all_clear = False
-            if (
-                state.notified
-                and not state.all_clear_sent
-                and rules.allclear_enabled
-            ):
-                # Only a push can be retracted, and only once. A reading
-                # with no probability is no reading: it neither counts
-                # toward the all-clear nor breaks the run (the replay
-                # study skipped such rows the same way).
-                if over:
+            if notified and not state.all_clear_sent and rules.allclear_enabled:
+                # Only a push can be retracted, only once, and only until
+                # the rain it announced has arrived.
+                if is_raining(obs, rules):
+                    notified = False
                     below_streak = 0
-                elif decision_p is not None:
+                elif is_clear(
+                    obs, threshold_pct,
+                    onset_threshold_pct, single_threshold_pct,
+                ):
                     below_streak += 1
-                all_clear = below_streak >= max(1, int(rules.allclear_readings))
+                    all_clear = below_streak >= max(
+                        1, int(rules.allclear_readings),
+                    )
+                else:
+                    below_streak = 0
             return Decision(
                 SubState(
                     armed=False,
@@ -440,7 +492,7 @@ def evaluate(
                         else (state.below_since_utc or obs.radar_ts_utc)
                     ),
                     last_eval_radar_ts=obs.radar_ts_utc,
-                    notified=state.notified,
+                    notified=notified,
                     below_streak=below_streak,
                     all_clear_sent=state.all_clear_sent or all_clear,
                 ),
@@ -470,14 +522,7 @@ def evaluate(
                 ),
                 "deferred_quiet",
             )
-        already_raining = (
-            obs.eta_min is not None
-            and obs.eta_min <= rules.raining_now_eta_min
-        ) or (
-            obs.observed_mm_h is not None
-            and obs.observed_mm_h >= rules.raining_now_mm_h
-        )
-        if already_raining:
+        if is_raining(obs, rules):
             # Rain is already here — forecast to arrive within the next
             # breath, or measured falling at the point this very frame.
             # "Incoming" would be noise. Consume the arm silently.
