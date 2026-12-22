@@ -1000,3 +1000,93 @@ def test_target_wet_is_the_default_to_the_number(
     summary = json.loads((_back / "summary.json").read_text())["postprocess"]
     assert summary["column_template"] == "p_post_{lead}"
     assert summary["target"] == "wet"
+
+
+@pytest.mark.parametrize("target", ["wet", "onset"])
+def test_a_silent_station_month_is_left_out_of_the_labels(
+    corpus: Path, tmp_path: Path, small_silent_rule: None, target: str,
+) -> None:
+    """Station B's gauge stops in June: those rows get no label at all."""
+    import shutil
+
+    from dmi_nowcast_core.metobs import Observation as Obs
+
+    root = tmp_path / "silent"
+    shutil.copytree(corpus / "replay", root / "replay")
+    observations = []
+    for day in _days():
+        for station in STATIONS:
+            first = _first_wet_slot_min(day, station)
+            wet = {first + 10 * k for k in range(EVENT_SLOTS)}
+            if station == STATION_B and day[1] == 6:
+                wet = set()
+            observations += [
+                Obs(station_id=station, observed_utc=_at(day, minute),
+                    parameter_id="precip_past10min",
+                    value=0.5 if minute in wet else 0.0)
+                for minute in range(FIRST_SLOT_MIN, LAST_SLOT_MIN + 1, 10)
+            ]
+    StationObsStore(root / "corpus").append(observations)
+
+    off = _run(root, tmp_path / "off", "--target", target)
+    on = _run(
+        root, tmp_path / "on", "--target", target, "--silent-gauge-share", "0.2",
+    )
+    frames = (LAST_FRAME_MIN - FIRST_FRAME_MIN) // 10 + 1
+    masked_rows = DAYS_PER_MONTH * frames
+    for lead in ("20", "30"):
+        before, after = off["target_counts"][lead], on["target_counts"][lead]
+        assert after["rows"] == before["rows"] - masked_rows
+        assert after["excluded"] == before["excluded"] + masked_rows
+        # Every row that went was a false "dry".
+        assert after["positives"] == before["positives"]
+
+    assert "silent_gauge_months" not in off
+    assert "silent_gauge_share" not in off["settings"]
+    assert on["settings"]["silent_gauge_share"] == 0.2
+    [row] = on["silent_gauge_months"]
+    assert (row["station_id"], row["month"], row["wet_slots"]) == (
+        STATION_B, "2026-06", 0,
+    )
+    training = json.loads((tmp_path / "on" / "postprocess.json").read_text())["training"]
+    assert training["silent_gauge_months"] == [row]
+    assert "silent_gauge_share" not in json.loads(
+        (tmp_path / "off" / "postprocess.json").read_text()
+    )["training"]
+    assert f"{STATION_B} 2026-06" in (
+        tmp_path / "on" / "postprocess_report.md"
+    ).read_text()
+
+
+def test_both_truth_passes_judge_the_same_stations(
+    corpus: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dead gauge leaves the rows, never the list the median runs over.
+
+    The silent-gauge verdict depends on the stations passed in. If the
+    onset pass lost the dead gauge the grid pass had, a borderline month
+    could be masked in one and kept in the other: rain labelled "no onset".
+    """
+    seen: list[list[str]] = []
+    real_grid, real_truth = fit.bench.build_gauge_grid, fit.gauge_truth
+
+    def grid(corpus_dir, station_ids, *args, **kwargs):
+        seen.append(list(station_ids))
+        return real_grid(corpus_dir, station_ids, *args, **kwargs)
+
+    def truth(corpus_dir, station_ids, *args, **kwargs):
+        seen.append(list(station_ids))
+        return real_truth(corpus_dir, station_ids, *args, **kwargs)
+
+    def recode(rows, scored):
+        # As if STATION_B's gauge had been convicted by the dead-gauge rule.
+        real_recode(rows, scored)
+        rows["stations"] = [s for s in rows["stations"] if s != STATION_B]
+
+    real_recode = fit.bench._recode_stations
+    monkeypatch.setattr(fit.bench, "build_gauge_grid", grid)
+    monkeypatch.setattr(fit, "gauge_truth", truth)
+    monkeypatch.setattr(fit.bench, "_recode_stations", recode)
+    _run(corpus, tmp_path / "out", "--target", "onset")
+    assert len(seen) == 2 and seen[0] == seen[1]
+    assert STATION_B in seen[1]

@@ -81,6 +81,7 @@ from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_ONSET_MIN_MM,
     DEFAULT_PRODUCT_LEADS_MIN,
     DEFAULT_TOLERANCE_MIN,
+    check_silent_share,
 )
 
 # Re-exported wholesale so this module stays the entry point it always was
@@ -149,6 +150,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "bucket, not a dry place: it is excluded from the "
                         "scored pool and named in the output. 0 disables "
                         "the rule")
+    p.add_argument("--silent-gauge-share", type=float, default=0.0,
+                   help="mask a station's whole UTC month as unknown when its "
+                        "wet share is below this fraction of the month's "
+                        "median over the stations: a gauge that worked and "
+                        "then went silent. 0.2 is the recommended value; "
+                        "0 disables the rule")
     p.add_argument("--coverage-gap-min", type=int,
                    default=DEFAULT_COVERAGE_GAP_MIN,
                    help="a longer gap between frames ends a coverage run and "
@@ -277,6 +284,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.min_known_slots < 0:
         print("error: --min-known-slots must not be negative", file=sys.stderr)
         return 2
+    try:
+        check_silent_share(args.silent_gauge_share)
+    except ValueError as exc:
+        print(f"error: --silent-gauge-share: {exc}", file=sys.stderr)
+        return 2
     if not 0 < args.fallback_threshold_pct < 100:
         print(
             "error: --fallback-threshold-pct must be in (0, 100)",
@@ -301,6 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_min=int(args.dry_min),
         onset_min_mm=float(args.onset_min_mm),
         min_known_slots=int(args.min_known_slots),
+        silent_gauge_share=float(args.silent_gauge_share),
         coverage_gap_min=int(args.coverage_gap_min),
         far_cap=float(args.far_cap),
         min_useful_lead_min=float(args.min_useful_lead_min),

@@ -465,6 +465,31 @@ def test_a_false_alarm_over_a_gauge_hole_is_unscorable(tmp_path: Path) -> None:
     assert cell["far"] == pytest.approx(0.0)
 
 
+def test_a_silent_station_month_leaves_the_sweep_and_is_named(
+    tmp_path: Path, corpus: Path, small_silent_rule: None,
+) -> None:
+    """06120 was wet in 1 of 50 slots, the two-station median is 1.5 of 50,
+    so a share of 0.8 masks it, and its miss goes with it."""
+    out_md = tmp_path / "sweep.md"
+    off = _run(tmp_path, corpus)
+    assert "silent_gauge_share" not in off["settings"]
+    assert "silent_gauge_months" not in off["window"]
+    assert _cell(off, 30, 40)["misses"] == 1
+
+    on = _run(
+        tmp_path, corpus, "--silent-gauge-share", "0.8", "--out-md", str(out_md),
+    )
+    assert on["settings"]["silent_gauge_share"] == 0.8
+    assert on["window"]["silent_gauge_months"] == [{
+        "station_id": STATION_B, "month": "2026-06",
+        "known_slots": 50, "wet_slots": 1,
+        "wet_share": 0.02, "median_wet_share": 0.03,
+    }]
+    cell = _cell(on, 30, 40)
+    assert (cell["hits"], cell["false_alarms"], cell["misses"]) == (1, 1, 0)
+    assert f"{STATION_B} 2026-06 (2.00 % wet, median 3.00 %)" in out_md.read_text()
+
+
 def test_lead_10_skips_the_null_row_and_fires_one_frame_later(
     tmp_path: Path, corpus: Path,
 ) -> None:

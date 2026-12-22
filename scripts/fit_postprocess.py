@@ -172,12 +172,14 @@ from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_MIN_KNOWN_SLOTS,
     DEFAULT_ONSET_MIN_MM,
     DEFAULT_TOLERANCE_MIN,
+    check_silent_share,
 )
 from dmi_nowcast_sidecar.threshold_sweep import (  # noqa: E402
     SweepError,
     decision_parquets,
     gauge_truth,
     parse_leads,
+    silent_gauge_sentence,
     write_atomic,
 )
 
@@ -607,6 +609,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"{', '.join(bench._dead_label(r) for r in report['dead_gauges']) or 'none'} |",
         "",
     ]
+    if settings.get("silent_gauge_share"):
+        lines += [silent_gauge_sentence(
+            settings["silent_gauge_share"], report.get("silent_gauge_months"),
+        ), ""]
     provenance = report.get("run_settings") or {}
     if provenance.get("available"):
         lines += [
@@ -1799,6 +1805,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--min-known-slots", type=int, default=DEFAULT_MIN_KNOWN_SLOTS,
                    help="dead-gauge rule, as in the benchmark report")
+    p.add_argument("--silent-gauge-share", type=float, default=0.0,
+                   help="mask a station's whole UTC month as unknown when its "
+                        "wet share is below this fraction of the month's "
+                        "median over the stations: a gauge that worked and "
+                        "then went silent. 0.2 is the recommended value; "
+                        "0 disables the rule")
     p.add_argument("--dry-min", type=int, default=DEFAULT_DRY_MIN)
     p.add_argument("--onset-min-mm", type=float, default=DEFAULT_ONSET_MIN_MM)
     p.add_argument("--resamples", type=int, default=bench.DEFAULT_RESAMPLES,
@@ -1845,6 +1857,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             station_coordinates(args.points)
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        check_silent_share(args.silent_gauge_share)
+    except ValueError as exc:
+        print(f"error: --silent-gauge-share: {exc}", file=sys.stderr)
         return 2
     if args.resamples < 0:
         print("error: --resamples must not be negative", file=sys.stderr)
@@ -1900,12 +1917,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     original_ids = list(rows["stations"])
     original_codes = np.array(rows["station"], dtype=np.int64, copy=True)
 
+    silent_share = float(args.silent_gauge_share)
+    silent_months: list[dict] = []
+    # The list BOTH truth passes read. The silent-gauge rule judges a month
+    # against the median of the stations passed in, so a second pass over
+    # the recoded list (dead gauges gone) could mask a borderline month the
+    # grid kept, and label its rain "no onset".
+    truth_ids = sorted(rows["stations"])
     grid, dead_rows, scored = bench.build_gauge_grid(
-        Path(args.corpus_dir), sorted(rows["stations"]),
+        Path(args.corpus_dir), truth_ids,
         bench.decision_window(rows["t"]),
         dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
-        min_known_slots=int(args.min_known_slots), log=log,
+        min_known_slots=int(args.min_known_slots),
+        silent_share=silent_share, log=log, silent_out=silent_months,
     )
+    # Recorded in the report and in the artefact, and only when the rule
+    # is on: with it off both are what they were before it existed.
+    silent_block = {} if silent_share <= 0 else {
+        "silent_gauge_share": silent_share,
+        "silent_gauge_months": silent_months,
+    }
     bench._recode_stations(rows, scored)
     truth = build_truth(rows, grid, leads)
 
@@ -1933,10 +1964,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # grades a warning with. The grid above is still needed — it is
         # what says whether a window without an onset was fully reported.
         onsets, _known_until, _slots, _dead = gauge_truth(
-            Path(args.corpus_dir), sorted(rows["stations"]),
+            Path(args.corpus_dir), truth_ids,
             bench.decision_window(rows["t"]),
             dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
-            min_known_slots=int(args.min_known_slots), log=log,
+            min_known_slots=int(args.min_known_slots),
+            silent_share=silent_share, log=log,
         )
         truth = build_onset_truth(
             rows, grid, onsets, scored, leads,
@@ -2067,6 +2099,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "run_dirs": [str(d) for d in run_dirs],
             "corpus_dir": str(args.corpus_dir),
             "dead_gauges": [row["station_id"] for row in dead_rows],
+            **silent_block,
             "settings": settings.to_json(),
             # The protocol belongs in the ARTEFACT, not only in the
             # report: a model fitted under 'random-point' was trained
@@ -2096,6 +2129,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "l2": float(args.l2),
             "isotonic_bins": int(args.isotonic_bins),
             "min_known_slots": int(args.min_known_slots),
+            **(
+                {"silent_gauge_share": silent_share} if silent_share > 0 else {}
+            ),
             "dry_min": int(args.dry_min),
             "onset_min_mm": float(args.onset_min_mm),
             "resamples": int(args.resamples),
@@ -2147,6 +2183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "column" if pp.DRY_COLUMN in features else "derived from the gauge store"
         ),
         "dead_gauges": dead_rows,
+        **({"silent_gauge_months": silent_months} if silent_share > 0 else {}),
         "run_settings": bench.run_settings(run_dirs),
         "evaluation": _strip_arrays(evaluation),
         "distance_weights": weights_block,

@@ -449,6 +449,80 @@ class TestLayerB:
         payload = _run(corpus, "--layers", "b")
         assert payload["dead_gauges"] == []
 
+    def test_a_silent_station_month_is_unusable_not_dry(
+        self, corpus: Path, small_silent_rule: None,
+    ) -> None:
+        """06120 is silent in all three months; the mask takes its rows out.
+
+        Off, its 39 rows are graded "dry" like any other and the document
+        carries no trace of the rule.
+        """
+        off = _run(corpus, "--layers", "bc")
+        assert "silent_gauge_months" not in off
+        assert "silent_gauge_share" not in off["settings"]
+        assert "Silent station-months" not in (
+            corpus / "out" / "benchmark.md"
+        ).read_text()
+
+        payload = _run(corpus, "--layers", "bc", "--silent-gauge-share", "0.2")
+        assert payload["settings"]["silent_gauge_share"] == 0.2
+        months = payload["silent_gauge_months"]
+        assert [(r["station_id"], r["month"]) for r in months] == [
+            (STATION_B, f"{y}-{m:02d}") for y, m, _d in sorted(DAYS)
+        ]
+        assert {r["known_slots"] for r in months} == {25}
+        pooled = payload["layer_b"]["leads"]["20"]["all"]["baseline"]
+        assert pooled["n"] == FRAMES_PER_DAY * len(DAYS) == 39
+        assert pooled["base_rate"] == pytest.approx(9 / 39, abs=1e-6)
+        assert f"{STATION_B} {months[0]['month']} (0.00 % wet" in (
+            corpus / "out" / "benchmark.md"
+        ).read_text()
+
+    def test_layer_c_alone_names_the_silent_months_too(
+        self, corpus: Path, small_silent_rule: None,
+    ) -> None:
+        payload = _run(corpus, "--layers", "c", "--silent-gauge-share", "0.2")
+        assert len(payload["silent_gauge_months"]) == len(DAYS)
+
+    def test_the_grid_reads_a_masked_slot_as_unknown(
+        self, corpus: Path, small_silent_rule: None,
+    ) -> None:
+        import numpy as np
+
+        day = DAYS[0]
+        t = np.array([int(_at(day, FIRST_FRAME_MIN).timestamp())])
+        window = (_at(min(DAYS), 0), _at(max(DAYS), 23 * 60))
+
+        def ask(share: float) -> tuple[list, dict]:
+            masked: list[dict] = []
+            grid, _dead, scored = report_module.build_gauge_grid(
+                corpus / "corpus", list(STATIONS), window,
+                dry_min=60, onset_min_mm=0.2, min_known_slots=500,
+                silent_share=share, silent_out=masked,
+            )
+            return masked, {
+                s: tuple(
+                    bool(x[0]) for x in grid.outcome(t, np.array([scored.index(s)]), 20)
+                )
+                for s in STATIONS
+            }
+
+        # ``(outcome, usable)``: a certified dry window, then no verdict.
+        assert ask(0.0) == ([], {STATION_A: (False, True), STATION_B: (False, True)})
+        masked, got = ask(0.2)
+        assert got == {STATION_A: (False, True), STATION_B: (False, False)}
+        assert {row["station_id"] for row in masked} == {STATION_B}
+
+    def test_a_silent_share_out_of_range_is_a_usage_error(
+        self, corpus: Path, capsys: pytest.CaptureFixture,
+    ) -> None:
+        assert report_module.main([
+            "--baseline", str(corpus / "replay"),
+            "--corpus-dir", str(corpus / "corpus"),
+            "--out-dir", str(corpus / "out"), "--silent-gauge-share", "1.5",
+        ]) == 2
+        assert "--silent-gauge-share" in capsys.readouterr().err
+
 
 # ---------------------------------------------------------------------------
 # Layer C, and the leave-one-month-out refit

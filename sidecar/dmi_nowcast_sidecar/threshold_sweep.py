@@ -670,6 +670,8 @@ def gauge_truth(
     min_known_slots: int = DEFAULT_MIN_KNOWN_SLOTS,
     log=None,
     known_out: dict | None = None,
+    silent_share: float = 0.0,
+    silent_out: list | None = None,
 ) -> tuple[dict[str, list[datetime]], dict[str, datetime], int, list[str]]:
     """``(onsets, known_until, known slot count, dead gauges)`` per station.
 
@@ -704,6 +706,12 @@ def gauge_truth(
     absent from ``known_until``, and therefore absent from
     ``run_fit``'s ``scored_stations``.
 
+    ``silent_share`` above 0 also masks the **silent station-months**: a
+    gauge that worked and then stopped, which the dead-gauge rule cannot
+    see over a long window (``warning_score.gauge_truth_vectorised``). The
+    masked slots are unknown in everything returned here. ``silent_out``,
+    when given, is filled with one dict per masked station-month.
+
     None of this depends on the lead or the threshold, so it is computed
     once and shared by every cell of the sweep.
     """
@@ -714,8 +722,10 @@ def gauge_truth(
     truth = gauge_truth_vectorised(
         Path(corpus_dir), start - pad, end + pad, list(station_ids),
         dry_min=dry_min, onset_min_mm=onset_min_mm,
-        pad_min=GAUGE_PAD_MIN, log=log,
+        pad_min=GAUGE_PAD_MIN, silent_share=silent_share, log=log,
     )
+    if silent_out is not None:
+        silent_out.extend(row.to_json() for row in truth.silent_months)
     dead = dead_gauges(truth, min_known_slots=int(min_known_slots), log=log)
     excluded = set(dead)
     onsets = {s: v for s, v in truth.onsets.items() if s not in excluded}
@@ -733,6 +743,21 @@ def gauge_truth(
             f"{len(dead)} dead gauge(s) excluded"
         )
     return onsets, known_until, truth.known_slots, dead
+
+
+def silent_gauge_sentence(
+    share: float, months: Sequence[Mapping[str, Any]] | None,
+) -> str:
+    """The one line every report states the silent-gauge rule in."""
+    masked = ", ".join(
+        f"{row['station_id']} {row['month']} ({row['wet_share'] * 100:.2f} % "
+        f"wet, median {row['median_wet_share'] * 100:.2f} %)"
+        for row in months or ()
+    )
+    return (
+        "Silent station-months masked as unknown (wet share below "
+        f"{float(share):g} × the month's median): {masked or 'none'}."
+    )
 
 
 def radar_truth(
@@ -1737,6 +1762,10 @@ def render_markdown(payload: dict) -> str:
             + ". A bucket stuck at zero turns every wet slot at that "
             "station into a false alarm the rule could not have avoided."
         )
+    if settings.get("silent_gauge_share"):
+        lines.append("- " + silent_gauge_sentence(
+            settings["silent_gauge_share"], window.get("silent_gauge_months"),
+        ))
     seasons = (payload.get("strata") or {}).get("season") or {}
     if seasons:
         lines.append(
@@ -2147,6 +2176,10 @@ class SweepOptions:
     #: it as a dead gauge (``warning_score.dead_gauges``). 0 switches the
     #: rule off and puts stuck-at-zero buckets back in the pool.
     min_known_slots: int = DEFAULT_MIN_KNOWN_SLOTS
+    #: The silent-gauge rule's share (``warning_score.SILENT_GAUGE_SHARE``
+    #: is the value to pass). 0 is off, and the payload is then exactly
+    #: what it was before the rule existed.
+    silent_gauge_share: float = 0.0
     coverage_gap_min: int = DEFAULT_COVERAGE_GAP_MIN
     far_cap: float = DEFAULT_FAR_CAP
     min_useful_lead_min: float = FIT_MIN_USEFUL_LEAD_MIN
@@ -2310,11 +2343,13 @@ def run_fit(options: SweepOptions, *, log=None) -> dict:
     window_from, window_to = min(stamps), max(stamps)
     del stamps
     known_grids: dict = {}
+    silent_months: list[dict] = []
     onsets_by_station, known_until, known_slots, dead = gauge_truth(
         Path(options.corpus_dir), station_ids, (window_from, window_to),
         dry_min=options.dry_min, onset_min_mm=options.onset_min_mm,
         min_known_slots=options.min_known_slots, log=log,
         known_out=known_grids,
+        silent_share=float(options.silent_gauge_share), silent_out=silent_months,
     )
     if known_slots == 0:
         raise SweepError("the gauge store has no observations over this window")
@@ -2474,6 +2509,12 @@ def run_fit(options: SweepOptions, *, log=None) -> dict:
         },
     }
 
+    if options.silent_gauge_share > 0:
+        payload["settings"]["silent_gauge_share"] = float(
+            options.silent_gauge_share
+        )
+        payload["window"]["silent_gauge_months"] = silent_months
+
     thresholds_doc = build_thresholds_document(
         payload, fallback_threshold_pct=int(options.fallback_threshold_pct),
     )
@@ -2510,6 +2551,7 @@ __all__ = [
     "decision_parquets",
     "filter_tracks_by_months",
     "gauge_truth",
+    "silent_gauge_sentence",
     "in_months",
     "month_filter",
     "load_decisions",

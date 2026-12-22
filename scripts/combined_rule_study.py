@@ -71,11 +71,15 @@ from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_MIN_KNOWN_SLOTS,
     DEFAULT_ONSET_MIN_MM,
     DEFAULT_TOLERANCE_MIN,
+    check_silent_share,
     coverage_runs,
     score_warnings,
     skill_scores,
 )
-from dmi_nowcast_sidecar.threshold_sweep import FIT_MIN_USEFUL_LEAD_MIN  # noqa: E402
+from dmi_nowcast_sidecar.threshold_sweep import (  # noqa: E402
+    FIT_MIN_USEFUL_LEAD_MIN,
+    silent_gauge_sentence,
+)
 
 LEADS = (20, 30, 45, 60)
 #: The shipped thresholds on p_post (thresholds_rp_trees_all).
@@ -429,6 +433,9 @@ def render_markdown(r: dict) -> str:
     if unsc:
         L += ["Unscorable warnings (no claim, gauge hole in the window or its dry lead-in; "
               "out of every count above): " + ", ".join(f"{k}: {v}" for k, v in unsc.items()) + ".", ""]
+    if r["settings"].get("silent_gauge_share"):
+        L += [silent_gauge_sentence(r["settings"]["silent_gauge_share"],
+                                    r.get("silent_gauge_months")), ""]
     if not r["sanity_gate"]["passed"]:
         return "\n".join(L + ["The gate failed; no other number is reported."]) + "\n"
 
@@ -513,6 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--leads", default="20,30,45,60")
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--silent-gauge-share", type=float, default=0.0,
+                    help="mask a station's whole UTC month as unknown when its "
+                         "wet share is below this fraction of the month's "
+                         "median over the stations: a gauge that worked and "
+                         "then went silent. 0.2 is the recommended value; "
+                         "0 disables the rule")
     ap.add_argument("--blend", action="store_true", help="add the blend family")
     ap.add_argument("--gate-only", action="store_true", help="run only the sanity-gate cells")
     ap.add_argument("--render-only", action="store_true",
@@ -524,6 +537,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from dmi_nowcast_sidecar.threshold_sweep import gauge_truth
 
     args = build_parser().parse_args(argv)
+    try:
+        check_silent_share(args.silent_gauge_share)
+    except ValueError as exc:
+        print(f"error: --silent-gauge-share: {exc}", file=sys.stderr)
+        return 2
     started = time.time()
     out = Path(args.out_dir)
     if args.render_only:
@@ -546,10 +564,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     lo = min(int(a["radar"].min()) for a in post.values())
     hi = max(int(a["radar"].max()) for a in post.values())
     known_grids: dict = {}
+    silent_months: list = []
     onsets, known_until, _slots, dead = gauge_truth(
         Path(args.corpus_dir), stations, (ers.to_dt(lo), ers.to_dt(hi)),
         dry_min=DEFAULT_DRY_MIN, onset_min_mm=DEFAULT_ONSET_MIN_MM,
-        min_known_slots=DEFAULT_MIN_KNOWN_SLOTS, log=log, known_out=known_grids)
+        min_known_slots=DEFAULT_MIN_KNOWN_SLOTS, log=log, known_out=known_grids,
+        silent_share=float(args.silent_gauge_share), silent_out=silent_months)
     scored = [s for s in stations if s in known_until]
     day0 = lo - lo % US_PER_DAY
     n_days = int((hi + (60 + DEFAULT_TOLERANCE_MIN) * ers.US_PER_MIN - day0) // US_PER_DAY) + 1
@@ -595,6 +615,9 @@ def main(argv: Sequence[str] | None = None) -> int:
               "leads": {},
               "settings": {"served_pct": SERVED_PCT, "onset_grid": ONSET_GRID, "a_grid": A_GRID,
                            "b_grid": B_GRID, "blend": bool(args.blend), "bootstrap_n": BOOTSTRAP_N}}
+    if args.silent_gauge_share > 0:
+        report["settings"]["silent_gauge_share"] = float(args.silent_gauge_share)
+        report["silent_gauge_months"] = silent_months
     if passed and not args.gate_only:
         families = ["onset", "or", "and"] + (["blend"] if args.blend else [])
         for lead in leads:

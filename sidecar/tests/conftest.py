@@ -45,3 +45,16 @@ def config_yaml(tmp_path: Path) -> Path:
         f"  data_dir: {tmp_path / 'data'}\n"
     )
     return p
+
+
+@pytest.fixture
+def small_silent_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The silent-gauge rule's evidence floors, cut to a two-station fixture.
+
+    A week of slots at ten stations is what the shipped rule wants; the
+    rule itself is tested at full size in the core suite.
+    """
+    from dmi_nowcast_core import warning_score
+
+    monkeypatch.setattr(warning_score, "SILENT_MIN_KNOWN_SLOTS", 20)
+    monkeypatch.setattr(warning_score, "SILENT_MIN_STATIONS", 2)

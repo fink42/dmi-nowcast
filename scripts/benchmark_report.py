@@ -145,6 +145,7 @@ from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_ONSET_MIN_MM,
     DEFAULT_TOLERANCE_MIN,
     SLOT_MIN,
+    check_silent_share,
     dead_gauge_scan,
     gauge_truth_vectorised,
     p_rain_column,
@@ -184,6 +185,7 @@ from dmi_nowcast_sidecar.threshold_sweep import (  # noqa: E402
     release_shared,
     replay_station,
     run_sweep,
+    silent_gauge_sentence,
     write_atomic,
 )
 from dmi_nowcast_core.warning_score import score_warnings  # noqa: E402
@@ -692,6 +694,7 @@ class FoldSet:
         min_known_slots: int,
         coverage_gap_min: int,
         column_for: Callable[[int], str] = p_rain_column,
+        silent_share: float = 0.0,
         log=None,
     ) -> None:
         # A non-default probability column is not in the decision schema,
@@ -729,11 +732,13 @@ class FoldSet:
         # ``{station: KnownGrid}`` (review R5): a warning with no claim
         # over a gauge hole is graded unscorable, in the fit and the score.
         known_grids: dict = {}
+        silent_months: list[dict] = []
         onsets, known_until, known_slots, dead = gauge_truth(
             Path(corpus_dir), station_ids, window,
             dry_min=dry_min, onset_min_mm=onset_min_mm,
             min_known_slots=min_known_slots, log=log,
             known_out=known_grids,
+            silent_share=silent_share, silent_out=silent_months,
         )
         if known_slots == 0:
             raise SweepError("the gauge store has no observations over this window")
@@ -746,6 +751,7 @@ class FoldSet:
         self.known_until = known_until
         self.known_grids = known_grids
         self.dead = dead
+        self.silent_months = silent_months
         self.leads = usable
         self.window = window
 
@@ -1186,6 +1192,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"(≥ {settings['min_known_slots']} known slots and never wet)."
         )
     lines.append("")
+    if settings.get("silent_gauge_share"):
+        lines.append(silent_gauge_sentence(
+            settings["silent_gauge_share"], report.get("silent_gauge_months"),
+        ))
+        lines.append("")
     lines.append(SHOULDER_NOTE)
     lines.append("")
 
@@ -1516,6 +1527,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="a station reporting at least this many gauge slots "
                         "over the window and never once wet is excluded as a "
                         "dead gauge; 0 disables the rule")
+    p.add_argument("--silent-gauge-share", type=float, default=0.0,
+                   help="mask a station's whole UTC month as unknown when its "
+                        "wet share is below this fraction of the month's "
+                        "median over the stations: a gauge that worked and "
+                        "then went silent. 0.2 is the recommended value; "
+                        "0 disables the rule")
     p.add_argument("--dry-min", type=int, default=DEFAULT_DRY_MIN)
     p.add_argument("--onset-min-mm", type=float, default=DEFAULT_ONSET_MIN_MM)
     p.add_argument("--tolerance-min", type=int, default=DEFAULT_TOLERANCE_MIN)
@@ -1570,6 +1587,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    try:
+        check_silent_share(args.silent_gauge_share)
+    except ValueError as exc:
+        print(f"error: --silent-gauge-share: {exc}", file=sys.stderr)
+        return 2
     if args.resamples < 0:
         print("error: --resamples must not be negative", file=sys.stderr)
         return 2
@@ -1577,6 +1599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("error: --ci must be in (0, 1)", file=sys.stderr)
         return 2
 
+    silent_share = float(args.silent_gauge_share)
     baseline_dirs = [Path(d) for d in args.baseline_dirs]
     candidate_dirs = (
         [Path(d) for d in args.candidate_dirs] if args.candidate_dirs else None
@@ -1592,6 +1615,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             "thresholds": list(thresholds),
             "min_known_slots": int(args.min_known_slots),
+            **(
+                {"silent_gauge_share": silent_share} if silent_share > 0 else {}
+            ),
             "dry_min": int(args.dry_min),
             "onset_min_mm": float(args.onset_min_mm),
             "tolerance_min": int(args.tolerance_min),
@@ -1691,12 +1717,17 @@ def _run_layer_b(
     ids = sorted(set(baseline["stations"]) | set(
         candidate["stations"] if candidate else []
     ))
+    silent_months: list[dict] = []
     grid, dead_rows, scored = build_gauge_grid(
         Path(args.corpus_dir), ids, decision_window(baseline["t"]),
         dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
-        min_known_slots=int(args.min_known_slots), log=log,
+        min_known_slots=int(args.min_known_slots),
+        silent_share=float(args.silent_gauge_share), log=log,
+        silent_out=silent_months,
     )
     report["dead_gauges"] = dead_rows
+    if args.silent_gauge_share > 0:
+        report["silent_gauge_months"] = silent_months
 
     # Re-code the station column against the scored set; a row at an
     # excluded station gets code -1 and is dropped with the rest.
@@ -1751,8 +1782,11 @@ def _run_layer_c(
         dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
         min_known_slots=int(args.min_known_slots),
         coverage_gap_min=int(args.coverage_gap_min),
-        column_for=column_for, log=log,
+        column_for=column_for,
+        silent_share=float(args.silent_gauge_share), log=log,
     )
+    if args.silent_gauge_share > 0:
+        report.setdefault("silent_gauge_months", base_folds.silent_months)
     if "dead_gauges" not in report:
         report["dead_gauges"] = [{"station_id": s} for s in base_folds.dead]
     report["baseline"].setdefault("rows", base_folds.n_rows)
@@ -1771,7 +1805,8 @@ def _run_layer_c(
         dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
         min_known_slots=int(args.min_known_slots),
         coverage_gap_min=int(args.coverage_gap_min),
-        column_for=_candidate_column_for(args), log=log,
+        column_for=_candidate_column_for(args),
+        silent_share=float(args.silent_gauge_share), log=log,
     )
     report["candidate"].setdefault("rows", cand_folds.n_rows)
     report["candidate"].setdefault("stations", len(cand_folds.stations))

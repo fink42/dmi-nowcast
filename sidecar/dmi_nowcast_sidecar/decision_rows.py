@@ -383,7 +383,9 @@ def build_gauge_grid(
     dry_min: int,
     onset_min_mm: float,
     min_known_slots: int,
+    silent_share: float = 0.0,
     log=None,
+    silent_out: list | None = None,
 ) -> tuple["GaugeGrid", list[dict], list[str]]:
     """``(grid, dead-gauge rows, scored stations)`` for a decision window.
 
@@ -391,13 +393,20 @@ def build_gauge_grid(
     the gauges — ``scripts/fit_postprocess.py`` fits on exactly this
     outcome — uses the same window pad, the same wet rule and the same
     dead-gauge exclusions rather than a second opinion about any of them.
+
+    ``silent_share`` is the silent-gauge rule
+    (``warning_score.gauge_truth_vectorised``), off at 0. A masked slot is
+    unknown on the grid, so a window over it is not usable. ``silent_out``,
+    when given, is filled with one dict per masked station-month.
     """
     pad = timedelta(minutes=GAUGE_PAD_MIN)
     truth = gauge_truth_vectorised(
         Path(corpus_dir), window[0] - pad, window[1] + pad, list(station_ids),
         dry_min=int(dry_min), onset_min_mm=float(onset_min_mm),
-        pad_min=GAUGE_PAD_MIN, log=log,
+        pad_min=GAUGE_PAD_MIN, silent_share=silent_share, log=log,
     )
+    if silent_out is not None:
+        silent_out.extend(row.to_json() for row in truth.silent_months)
     dead = dead_gauge_scan(truth, min_known_slots=int(min_known_slots))
     if log:
         for row in dead:

@@ -214,6 +214,11 @@ __all__ = [
     "StationSlots",
     "GaugeTruth",
     "gauge_truth_vectorised",
+    "SILENT_GAUGE_SHARE",
+    "SILENT_MIN_KNOWN_SLOTS",
+    "SILENT_MIN_STATIONS",
+    "SilentMonth",
+    "check_silent_share",
     "DEFAULT_MIN_KNOWN_SLOTS",
     "DeadGauge",
     "dead_gauge_scan",
@@ -1066,6 +1071,9 @@ class GaugeTruth:
     #: it is quoted in stored reports.
     known_slots: int = 0
     slot_min: int = SLOT_MIN
+    #: The station-months the silent-gauge rule turned UNKNOWN, by station
+    #: and month. Empty when the rule is off, which is the default.
+    silent_months: tuple["SilentMonth", ...] = ()
 
     def wet_at(self, station_id: str, when: datetime) -> bool | None:
         """The wet flag at one station's slot, or ``None`` if unknown."""
@@ -1183,6 +1191,107 @@ def _absorb_batch(
     return int(batch.num_rows)
 
 
+# ---------------------------------------------------------------------------
+# Silent station-months: a gauge that worked, and then stopped
+# ---------------------------------------------------------------------------
+
+#: The silent-gauge rule's three numbers. A station-month is SILENT when
+#: the station reported at least :data:`SILENT_MIN_KNOWN_SLOTS` slots in
+#: that UTC calendar month (about a week of continuous reporting) and its
+#: wet share is below ``silent_share`` times the median wet share over the
+#: stations that did. No verdict where that median is zero or fewer than
+#: :data:`SILENT_MIN_STATIONS` stations qualify: the first is a dry month,
+#: the second too few neighbours to call one station the odd one out.
+#:
+#: The evidence. :func:`dead_gauges` convicts a station that was never wet
+#: over the WHOLE window, so a gauge that worked for months and then went
+#: silent survives a full-year window with every rainy slot after that
+#: labelled dry. Station 06069 was normal from 2025-12 to 2026-08, then
+#: reported 4 119 slots in 2026-09 and 1 910 in 2026-10 without one wet
+#: slot, while the network median was 6.6 % and 9.2 %.
+#:
+#: :data:`SILENT_GAUGE_SHARE` is the recommended share, NOT a default: the
+#: rule is opt-in, and every ``silent_share`` parameter defaults to 0, off.
+SILENT_GAUGE_SHARE = 0.2
+SILENT_MIN_KNOWN_SLOTS = 1000
+SILENT_MIN_STATIONS = 10
+
+
+@dataclass(frozen=True)
+class SilentMonth:
+    """One masked station-month and the counts that convicted it."""
+
+    station_id: str
+    #: ``"2026-09"``: the UTC calendar month the slot ENDS fall in.
+    month: str
+    #: What the station reported there BEFORE the mask.
+    known_slots: int
+    wet_slots: int
+    wet_share: float
+    #: The median wet share it was held against.
+    median_wet_share: float
+
+    def to_json(self) -> dict:
+        """The row a report carries."""
+        return {
+            "station_id": self.station_id,
+            "month": self.month,
+            "known_slots": self.known_slots,
+            "wet_slots": self.wet_slots,
+            "wet_share": round(self.wet_share, 6),
+            "median_wet_share": round(self.median_wet_share, 6),
+        }
+
+
+def check_silent_share(value: float) -> float:
+    """``value`` as a float in ``[0, 1)``, or ``ValueError``. 0 is off."""
+    share = float(value)
+    if not 0.0 <= share < 1.0:
+        raise ValueError(f"silent-gauge share must be in [0, 1), got {value}")
+    return share
+
+
+def _silent_months(
+    known: Any, wet: Any, slot_ends: Any, stations: Sequence[str], share: float,
+) -> list[tuple[int, slice, SilentMonth]]:
+    """``(row, slot range, evidence)`` of every silent station-month.
+
+    ``known`` / ``wet`` are the station × slot grids. The pad slivers of
+    the neighbouring months are judged like any other month and never
+    convict: two hours is nowhere near the evidence floor.
+    """
+    import numpy as np
+
+    first = datetime.fromtimestamp(int(slot_ends[0]), timezone.utc)
+    last = datetime.fromtimestamp(int(slot_ends[-1]), timezone.utc)
+    out: list[tuple[int, slice, SilentMonth]] = []
+    for year, month in _months_between(first, last):
+        begin, end = _month_window(year, month, timedelta(0))
+        lo, hi = np.searchsorted(
+            slot_ends, [int(begin.timestamp()), int(end.timestamp())],
+        )
+        n_known = np.count_nonzero(known[:, lo:hi], axis=1)
+        n_wet = np.count_nonzero(wet[:, lo:hi] & known[:, lo:hi], axis=1)
+        judged = np.flatnonzero(n_known >= SILENT_MIN_KNOWN_SLOTS)
+        if judged.size < SILENT_MIN_STATIONS:
+            continue
+        shares = n_wet[judged] / n_known[judged]
+        median = float(np.median(shares))
+        if median <= 0.0:
+            continue
+        for row, wet_share in zip(judged, shares):
+            if wet_share < share * median:
+                out.append((int(row), slice(int(lo), int(hi)), SilentMonth(
+                    station_id=str(stations[row]),
+                    month=f"{year}-{month:02d}",
+                    known_slots=int(n_known[row]),
+                    wet_slots=int(n_wet[row]),
+                    wet_share=float(wet_share),
+                    median_wet_share=median,
+                )))
+    return sorted(out, key=lambda item: (item[2].station_id, item[2].month))
+
+
 def gauge_truth_vectorised(
     store_root: Any,
     start: datetime,
@@ -1195,6 +1304,7 @@ def gauge_truth_vectorised(
     onset_min_mm: float | None = DEFAULT_ONSET_MIN_MM,
     slot_min: int = SLOT_MIN,
     pad_min: int = DEFAULT_GAUGE_PAD_MIN,
+    silent_share: float = 0.0,
     log=None,
 ) -> GaugeTruth:
     """The whole gauge truth for a window, in one vectorised pass.
@@ -1216,6 +1326,18 @@ def gauge_truth_vectorised(
     ``dry_min`` / ``onset_min_mm`` are the onset definition, exactly as
     :func:`onsets` reads them.
 
+    ``silent_share`` above 0 (:data:`SILENT_GAUGE_SHARE` is the value to
+    pass) turns every slot of a silent station-month UNKNOWN before
+    anything is derived from the grid, so the month has no onsets, no wet
+    or dry slots and no depths, and is handled exactly like a gauge that
+    reported nothing. At the edges of a masked month that means: its last
+    slots certify no dryness, so the month after it needs its own
+    ``dry_min`` before its first onset; and an onset in the last slot
+    before it is weighed on its own depth alone. The verdict uses the
+    months read, not the decision window inside them, and the median runs
+    over ``station_ids``. The masked station-months come back as
+    ``silent_months``, one log line each. 0 is off.
+
     Identical in result to ``gauge_slot_amounts`` + ``onsets`` per station
     per month, and about a thousand times faster; the equality is asserted
     against the reference implementation in the tests, on hand-made series
@@ -1228,6 +1350,7 @@ def gauge_truth_vectorised(
 
     if slot_min <= 0:
         raise ValueError("slot_min must be positive")
+    silent_share = check_silent_share(silent_share)
     store = StationObsStore(store_root)
     pad = timedelta(minutes=int(pad_min))
     months = _months_between(_as_utc(start, "start"), _as_utc(end, "end"))
@@ -1294,6 +1417,24 @@ def gauge_truth_vectorised(
         known = ~(np.isnan(mm) & np.isnan(dur))
         wet = (mm >= float(wet_mm)) | (dur >= float(wet_dur_min))
 
+    silent: list[SilentMonth] = []
+    if silent_share > 0.0:
+        for row, where, evidence in _silent_months(
+            known, wet, slot_ends, stations, silent_share,
+        ):
+            mm[row, where] = np.nan
+            dur[row, where] = np.nan
+            known[row, where] = False
+            wet[row, where] = False
+            silent.append(evidence)
+            if log:
+                log(
+                    f"silent gauge {evidence.station_id} {evidence.month}: "
+                    f"{evidence.known_slots} known slot(s), wet share "
+                    f"{evidence.wet_share:.2%} against a median of "
+                    f"{evidence.median_wet_share:.2%} — masked as unknown"
+                )
+
     truth_series: dict[str, StationSlots] = {}
     onsets_by_station: dict[str, list[datetime]] = {}
     known_until: dict[str, datetime] = {}
@@ -1326,6 +1467,7 @@ def gauge_truth_vectorised(
         known_until=known_until,
         known_slots=known_slots,
         slot_min=slot_min,
+        silent_months=tuple(silent),
     )
 
 
@@ -1395,10 +1537,22 @@ def dead_gauge_scan(
     :class:`StationSlots`. Sorted by station id; empty when nothing
     qualifies, and empty when ``min_known_slots <= 0``, which switches the
     rule off.
+
+    What the silent-gauge rule masked still counts here (without
+    ``on_days``, whose dates a month's tally cannot be split by). The mask
+    would otherwise erase the evidence against a gauge that never worked:
+    it would drop below the floor and come back into the pool.
     """
     import numpy as np
 
     series: Mapping[str, StationSlots] = getattr(truth, "series", truth)
+    masked: dict[str, tuple[int, int]] = {}
+    if on_days is None:
+        for row in getattr(truth, "silent_months", ()):
+            before = masked.get(row.station_id, (0, 0))
+            masked[row.station_id] = (
+                before[0] + row.known_slots, before[1] + row.wet_slots,
+            )
     floor = int(min_known_slots)
     day_set = None
     if on_days is not None:
@@ -1416,9 +1570,11 @@ def dead_gauge_scan(
             on_day = np.isin(slots.slot_end // 86_400, day_set)
             known = known & on_day
             wet = wet & on_day
-        n_wet = int(np.count_nonzero(wet))
+        masked_known, masked_wet = masked.get(str(station), (0, 0))
+        n_wet = int(np.count_nonzero(wet)) + masked_wet
         any_wet = any_wet or n_wet > 0
-        rows.append(DeadGauge(str(station), int(np.count_nonzero(known)), n_wet))
+        n_known = int(np.count_nonzero(known)) + masked_known
+        rows.append(DeadGauge(str(station), n_known, n_wet))
 
     if floor <= 0 or not any_wet:
         # No station saw rain: the WINDOW was dry, and excluding every

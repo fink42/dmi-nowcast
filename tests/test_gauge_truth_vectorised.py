@@ -30,6 +30,9 @@ from dmi_nowcast_core.warning_score import (
     DEFAULT_ONSET_MIN_MM,
     PRECIP_DUR_PARAM,
     PRECIP_PARAM,
+    SILENT_GAUGE_SHARE,
+    SILENT_MIN_KNOWN_SLOTS,
+    SILENT_MIN_STATIONS,
     SLOT_MIN,
     gauge_slot_amounts,
     gauge_slots,
@@ -510,6 +513,256 @@ def test_a_real_month_matches_the_reference() -> None:
     stations = StationObsStore(root).station_ids_in_month(year, month)[:12]
     start = datetime(year, month, 1, tzinfo=UTC)
     assert_same(root, stations, start, start + timedelta(days=1))
+
+
+# ---------------------------------------------------------------------------
+# Silent station-months
+# ---------------------------------------------------------------------------
+#
+# Twelve stations over 2026-06-21 .. 2026-08-10, so June and August carry
+# 1 440 known slots each and July all 4 464. A normal station has two wet
+# slots a day (0.3 mm each), a wet share of 2/144. In July:
+#
+#   S00  silent: not one wet slot, but normal in June and August, with
+#        rain planted right around the seams of the silent month
+#   S01  12 wet slots, just UNDER 0.2 x the median (62 x 0.2 = 12.4)
+#   S02  13 wet slots, just over it
+
+SILENT_START = datetime(2026, 6, 21, tzinfo=UTC)
+SILENT_END = datetime(2026, 8, 11, tzinfo=UTC)
+JULY = datetime(2026, 7, 1, tzinfo=UTC)
+AUGUST = datetime(2026, 8, 1, tzinfo=UTC)
+SILENT_STATIONS = [f"S{n:02d}" for n in range(12)]
+MINUTE = timedelta(minutes=1)
+
+
+def _silent_value(station: str, when: datetime) -> float:
+    day_slot = when.hour * 6 + when.minute // 10
+    in_july = JULY <= when < AUGUST
+    if station == "S00":
+        # Rain in the last slot of June, 30 min into August, and again
+        # after a proper dry spell of August's own.
+        if when in (JULY - 10 * MINUTE, AUGUST + 30 * MINUTE,
+                    AUGUST + 120 * MINUTE):
+            return 0.4
+        if in_july:
+            return 0.0
+    if in_july and station in ("S01", "S02"):
+        wet_days = 12 if station == "S01" else 13
+        return 0.3 if day_slot == 60 and when.day <= wet_days else 0.0
+    return 0.3 if day_slot in (60, 61) else 0.0
+
+
+def _silent_rows(value=_silent_value, stations=SILENT_STATIONS):
+    n = int((SILENT_END - SILENT_START) / timedelta(minutes=SLOT_MIN))
+    stamps = [SILENT_START + timedelta(minutes=SLOT_MIN * k) for k in range(n)]
+    return [
+        obs(station, when, value=value(station, when))
+        for station in stations for when in stamps
+    ]
+
+
+@pytest.fixture(scope="module")
+def silent_store(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("silent")
+    write(root, _silent_rows())
+    return root
+
+
+def _silent_truth(root: Path, share: float, stations=SILENT_STATIONS, **kwargs):
+    return gauge_truth_vectorised(
+        root, SILENT_START, SILENT_END, stations, silent_share=share, **kwargs,
+    )
+
+
+def _identical(a, b) -> bool:
+    import numpy as np
+
+    return (
+        a.onsets == b.onsets
+        and a.known_until == b.known_until
+        and a.known_slots == b.known_slots
+        and a.silent_months == b.silent_months
+        and list(a.series) == list(b.series)
+        and all(
+            np.array_equal(
+                getattr(a.series[s], name), getattr(b.series[s], name),
+                equal_nan=name in ("mm", "dur"),
+            )
+            for s in a.series
+            for name in ("slot_end", "mm", "dur", "known", "wet")
+        )
+    )
+
+
+def test_the_silent_rule_is_off_by_default(silent_store: Path) -> None:
+    truth = gauge_truth_vectorised(
+        silent_store, SILENT_START, SILENT_END, SILENT_STATIONS,
+    )
+    assert truth.silent_months == ()
+    # The silent station against the reference loop, which has no such rule.
+    alone = assert_same(silent_store, ["S00"], SILENT_START, SILENT_END)
+    assert alone.onsets["S00"] == truth.onsets["S00"]
+    assert _identical(truth, _silent_truth(silent_store, 0.0))
+    assert truth.wet_at("S00", datetime(2026, 7, 15, tzinfo=UTC)) is False
+
+
+def test_only_the_silent_month_is_masked(silent_store: Path) -> None:
+    off = _silent_truth(silent_store, 0.0)
+    lines: list[str] = []
+    on = _silent_truth(silent_store, SILENT_GAUGE_SHARE, log=lines.append)
+
+    assert [(r.station_id, r.month, r.known_slots, r.wet_slots)
+            for r in on.silent_months] == [
+        ("S00", "2026-07", 4464, 0),
+        # Some rain, but under the share. S02 has one wet slot more.
+        ("S01", "2026-07", 4464, 12),
+    ]
+    assert on.silent_months[0].median_wet_share == pytest.approx(2 / 144)
+    assert [line for line in lines if line.startswith("silent gauge")] == [
+        "silent gauge S00 2026-07: 4464 known slot(s), wet share 0.00% "
+        "against a median of 1.39% — masked as unknown",
+        "silent gauge S01 2026-07: 4464 known slot(s), wet share 0.27% "
+        "against a median of 1.39% — masked as unknown",
+    ]
+    for station in ("S00", "S01"):
+        for when, wet in on.series[station].slots():
+            if JULY <= when < AUGUST:
+                assert wet is None, (station, when)
+            else:
+                assert wet is off.wet_at(station, when), (station, when)
+        # Unknown everywhere it is read: no depth survives the mask either.
+        masked = ~on.series[station].known
+        assert (on.series[station].mm[masked] != on.series[station].mm[masked]).all()
+        assert not on.series[station].known_grid().all_known(
+            JULY + 60 * MINUTE, JULY + 90 * MINUTE,
+        )
+        # The good month before it keeps every onset it had.
+        june = [t for t in off.onsets[station] if t < JULY]
+        assert june and [t for t in on.onsets[station] if t < JULY] == june
+        assert not [t for t in on.onsets[station] if JULY <= t < AUGUST]
+    for station in SILENT_STATIONS[2:]:
+        assert on.onsets[station] == off.onsets[station]
+        assert on.known_until[station] == off.known_until[station]
+    assert on.known_slots < off.known_slots
+
+
+def test_a_masked_month_resets_the_dry_run_behind_it(silent_store: Path) -> None:
+    """August's first hour has no dry evidence of its own to stand on."""
+    off = _silent_truth(silent_store, 0.0)
+    on = _silent_truth(silent_store, SILENT_GAUGE_SHARE)
+    early, later = AUGUST + 30 * MINUTE, AUGUST + 120 * MINUTE
+    assert early in off.onsets["S00"] and later in off.onsets["S00"]
+    assert early not in on.onsets["S00"]
+    assert later in on.onsets["S00"]
+
+
+def test_a_silent_last_month_ends_the_known_record(tmp_path: Path) -> None:
+    """``known_until`` falls back to the last slot worth believing."""
+    write(tmp_path, [
+        row for row in _silent_rows()
+        if not (row.station_id == "S00" and row.observed_utc >= AUGUST)
+    ])
+    truth = _silent_truth(tmp_path, SILENT_GAUGE_SHARE)
+    assert truth.known_until["S00"] == JULY - 10 * MINUTE
+
+
+def test_the_silent_rule_agrees_with_a_row_at_a_time_reference(
+    silent_store: Path,
+) -> None:
+    """The definition in plain Python over the reference slot reader."""
+    from statistics import median
+
+    first, last = SILENT_START.replace(day=1) - PAD, datetime(2026, 9, 1, tzinfo=UTC) + PAD
+    table = StationObsStore(silent_store).read(
+        first, last, [PRECIP_PARAM, PRECIP_DUR_PARAM], SILENT_STATIONS,
+    ).to_pylist()
+    by_station: dict[str, list] = {s: [] for s in SILENT_STATIONS}
+    for row in table:
+        by_station[row["station_id"]].append(row)
+    slots = {
+        s: gauge_slot_amounts(by_station[s], s, start_utc=first, end_utc=last)
+        for s in SILENT_STATIONS
+    }
+    silent = set()
+    for month in (5, 6, 7, 8, 9):
+        shares = {}
+        for station, rows in slots.items():
+            flags = [w for t, w, _mm in rows if t.month == month and w is not None]
+            if len(flags) >= SILENT_MIN_KNOWN_SLOTS:
+                shares[station] = sum(flags) / len(flags)
+        if len(shares) >= SILENT_MIN_STATIONS and median(shares.values()) > 0:
+            floor = SILENT_GAUGE_SHARE * median(shares.values())
+            silent |= {(s, month) for s, share in shares.items() if share < floor}
+    assert silent == {("S00", 7), ("S01", 7)}
+
+    truth = _silent_truth(silent_store, SILENT_GAUGE_SHARE)
+    for station, rows in slots.items():
+        want = [
+            (t, None, None) if (station, t.month) in silent else (t, wet, mm)
+            for t, wet, mm in rows
+        ]
+        assert truth.onsets[station] == onsets(want), station
+        assert truth.series[station].slots() == [(t, w) for t, w, _mm in want]
+        assert truth.known_until[station] == max(
+            t for t, w, _mm in want if w is not None
+        )
+
+
+def test_a_dry_month_masks_nobody(tmp_path: Path) -> None:
+    """One wet station cannot convict eleven dry ones: the median is 0."""
+    write(tmp_path, _silent_rows(
+        lambda station, when: _silent_value(station, when) if station == "S05" else 0.0,
+    ))
+    assert _silent_truth(tmp_path, SILENT_GAUGE_SHARE).silent_months == ()
+
+
+def test_too_few_stations_or_slots_mask_nobody(silent_store: Path) -> None:
+    # Ten stations are enough, nine are not.
+    ten = _silent_truth(silent_store, SILENT_GAUGE_SHARE, SILENT_STATIONS[:10])
+    assert {r.station_id for r in ten.silent_months} == {"S00", "S01"}
+    nine = _silent_truth(silent_store, SILENT_GAUGE_SHARE, SILENT_STATIONS[:9])
+    assert nine.silent_months == ()
+
+
+def test_a_station_month_under_the_slot_floor_is_not_judged(tmp_path: Path) -> None:
+    """Silence for part of a month is not enough evidence on its own."""
+    rows = _silent_rows()
+    cut = JULY + (SILENT_MIN_KNOWN_SLOTS - 1) * SLOT_MIN * MINUTE
+    write(tmp_path, [
+        row for row in rows
+        if not (row.station_id == "S00" and cut <= row.observed_utc < AUGUST)
+    ])
+    truth = _silent_truth(tmp_path, SILENT_GAUGE_SHARE)
+    assert [r.station_id for r in truth.silent_months] == ["S01"]
+
+
+def test_the_mask_does_not_acquit_a_dead_gauge(tmp_path: Path) -> None:
+    """06080: silent in every month AND never wet. Masking its months takes
+    away the slots the dead-gauge rule counts, so they are counted back."""
+    from dmi_nowcast_core.warning_score import dead_gauge_scan
+
+    write(tmp_path, _silent_rows(
+        lambda station, when: 0.0 if station == "S03" else _silent_value(station, when),
+    ))
+    off = _silent_truth(tmp_path, 0.0)
+    on = _silent_truth(tmp_path, SILENT_GAUGE_SHARE)
+    assert [r.month for r in on.silent_months if r.station_id == "S03"] == [
+        "2026-06", "2026-07", "2026-08",
+    ]
+    assert not on.series["S03"].known.any()
+    [row] = dead_gauge_scan(on)
+    assert row.station_id == "S03"
+    # The same verdict on the same evidence, mask or no mask.
+    assert dead_gauge_scan(off) == [row]
+
+
+@pytest.mark.parametrize("share", [-0.1, 1.0, float("nan")])
+def test_a_share_outside_the_unit_interval_is_refused(
+    tmp_path: Path, share: float,
+) -> None:
+    with pytest.raises(ValueError, match="silent-gauge share"):
+        _silent_truth(tmp_path, share)
 
 
 @pytest.mark.slow

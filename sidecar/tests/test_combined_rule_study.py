@@ -95,3 +95,81 @@ def test_bootstrap_identical_rules_give_zero_delta():
     ci = study.bootstrap_delta(d, d, n=50)
     assert ci["d_precision_ci"] == [0.0, 0.0]
     assert ci["d_recall_ci"] == [0.0, 0.0]
+
+
+class _InlinePool:
+    """``ProcessPoolExecutor``'s shape, in this process.
+
+    The study forks, and a fork after other tests have started threads
+    (LightGBM, OpenCV, Arrow) can crash the child on macOS.
+    """
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def map(self, fn, tasks, chunksize=1):
+        return map(fn, tasks)
+
+
+def test_the_study_records_the_silent_gauge_rule(
+    tmp_path, small_silent_rule, monkeypatch,
+):
+    """End to end over two stations, one of them silent. The sanity gate is
+    pinned to the archive the study was written on, so it fails here (exit
+    3); the setting and the masked station-months are recorded either way."""
+    monkeypatch.setattr(study, "ProcessPoolExecutor", _InlinePool)
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from dmi_nowcast_core.metobs import Observation
+    from dmi_nowcast_core.station_store import StationObsStore
+
+    day = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    frames = [day + timedelta(minutes=10 * k) for k in range(36, 60)]
+    rows = [(t, s) for t in frames for s in ("06180", "06120")]
+    n = len(rows)
+    table = pa.table({
+        "radar_ts": pa.array([t for t, _s in rows], pa.timestamp("us", tz="UTC")),
+        "generated_at": pa.array([t for t, _s in rows], pa.timestamp("us", tz="UTC")),
+        "station_id": [s for _t, s in rows],
+        **{c: pa.array([v] * n, pa.float64()) for c, v in (
+            ("eta_min", 15.0), ("intensity_mm_h", 1.0),
+            ("observed_mm_h", 0.0), ("forecast_now_mm_h", 0.0))},
+        **{f"{kind}_{lead}": pa.array([0.9] * n, pa.float64())
+           for kind in ("p_post", "p_onset") for lead in (20, 30, 45, 60)},
+    })
+    (tmp_path / "run").mkdir()
+    pq.write_table(table, tmp_path / "run" / "a.parquet")
+    StationObsStore(tmp_path / "corpus").append([
+        Observation(station_id=s, observed_utc=day + timedelta(minutes=10 * k),
+                    parameter_id="precip_past10min",
+                    value=0.5 if s == "06180" and k in (50, 51) else 0.0)
+        for s in ("06180", "06120") for k in range(1, 100)
+    ])
+
+    def run(name, *extra):
+        assert study.main([
+            "--post-dir", str(tmp_path / "run"), "--onset-dir", str(tmp_path / "run"),
+            "--corpus-dir", str(tmp_path / "corpus"), "--out-dir", str(tmp_path / name),
+            "--workers", "1", "--gate-only", *extra]) == 3
+        return (json.loads((tmp_path / name / "results.json").read_text()),
+                (tmp_path / name / "report.md").read_text())
+
+    off, off_md = run("off")
+    assert "silent_gauge_share" not in off["settings"] and "silent_gauge_months" not in off
+    assert "Silent station-months" not in off_md
+    on, on_md = run("on", "--silent-gauge-share", "0.2")
+    assert on["settings"]["silent_gauge_share"] == 0.2
+    assert [(r["station_id"], r["month"]) for r in on["silent_gauge_months"]] == [("06120", "2026-06")]
+    assert "06120 2026-06 (0.00 % wet" in on_md
+    # The silent station has no known slot left, so it is not scored at all.
+    assert (off["stations_scored"], on["stations_scored"]) == (2, 1)
