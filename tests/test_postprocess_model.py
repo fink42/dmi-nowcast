@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from dmi_nowcast_core import postprocess as pp
+from dmi_nowcast_core import postprocess as pp, postprocess_trees
 from dmi_nowcast_core.calibrate import IsotonicCalibrator
 from tests.golden_fixture import (
     GOLDEN_DESIGN_LEADS,
@@ -1116,3 +1116,137 @@ def test_the_lead_columns_carry_a_monotone_constraint_for_the_trees() -> None:
     """+1 on the lead, 0 on everything else — LightGBM's own encoding."""
     names = ("raw_frac_own", "bulk_kmh", "lead_min", "log_lead_min")
     assert pp._lead_monotone_constraints(names) == [0, 0, 1, 1]
+
+
+# --- finished folds on disk ------------------------------------------------
+
+
+class TestFoldCache:
+    LOGISTIC = pp.FitSettings(kind=pp.KIND_LOGISTIC)
+
+    def _run(self, data, cache, settings=None, log=None, truth=None):
+        return pp.out_of_fold_predictions(
+            data["features"], data["truth"] if truth is None else truth,
+            data["leads"], month=data["month"],
+            settings=settings or self.LOGISTIC, design_leads=data["leads"],
+            fold_cache=cache, log=log,
+        )
+
+    @staticmethod
+    def _same(a, b) -> None:
+        assert a["folds"] == b["folds"]
+        for lead, values in a["out_of_fold"].items():
+            np.testing.assert_array_equal(values, b["out_of_fold"][lead])
+
+    def test_a_stopped_run_continues_and_ends_the_same(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        data = _shared_fixture(seed=61)
+        whole = self._run(data, None)
+        fitted: list[int] = []
+        fit_lead = pp.fit_lead
+
+        def stops(*args, **kwargs):
+            if len(fitted) == len(data["leads"]):
+                raise KeyboardInterrupt
+            fitted.append(1)
+            return fit_lead(*args, **kwargs)
+
+        monkeypatch.setattr(pp, "fit_lead", stops)
+        with pytest.raises(KeyboardInterrupt):
+            self._run(data, tmp_path)
+        monkeypatch.setattr(pp, "fit_lead", fit_lead)
+        assert len(list(tmp_path.glob("*/*.npz"))) == 1
+
+        lines: list[str] = []
+        self._same(whole, self._run(data, tmp_path, log=lines.append))
+        assert sum("read from the fold cache" in line for line in lines) == 1
+
+    def test_a_finished_run_is_read_back_without_fitting(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        data = _shared_fixture(seed=62)
+        first = self._run(data, tmp_path)
+
+        def never(*_args, **_kwargs):
+            raise AssertionError("a cached fold was fitted again")
+
+        monkeypatch.setattr(pp, "fit_lead", never)
+        self._same(first, self._run(data, tmp_path))
+        assert not list(tmp_path.glob("*/*.part"))
+
+    def test_another_question_never_reads_these_folds(self, tmp_path) -> None:
+        data = _shared_fixture(seed=63)
+        self._run(data, tmp_path)
+        lines: list[str] = []
+        self._run(
+            data, tmp_path, log=lines.append,
+            settings=pp.FitSettings(kind=pp.KIND_LOGISTIC, l2=5.0),
+        )
+        lead = data["leads"][0]
+        y, usable = data["truth"][lead]
+        flipped = np.array(y, copy=True)
+        flipped[np.flatnonzero(usable)[0]] = 1.0 - flipped[np.flatnonzero(usable)[0]]
+        self._run(
+            data, tmp_path, log=lines.append,
+            truth={**data["truth"], lead: (flipped, usable)},
+        )
+        features = dict(data["features"])
+        name = next(k for k in features if k.startswith("raw_frac_"))
+        features[name] = np.array(features[name], dtype=float, copy=True)
+        features[name][0] += 0.01
+        self._run({**data, "features": features}, tmp_path, log=lines.append)
+        assert not any("fold cache" in line for line in lines)
+        assert len(list(tmp_path.iterdir())) == 4
+
+    def test_it_refuses_a_narrowed_training_set(self, tmp_path) -> None:
+        data = _shared_fixture(seed=64)
+        with pytest.raises(ValueError, match="fold_cache"):
+            pp.out_of_fold_predictions(
+                data["features"], data["truth"], data["leads"],
+                month=data["month"], settings=self.LOGISTIC,
+                fold_cache=tmp_path, train_mask=lambda m, k: m != k,
+            )
+
+
+@pytest.mark.skipif(
+    not postprocess_trees.lightgbm_available(), reason="needs .venv-fit",
+)
+def test_a_tree_fold_scores_as_the_numpy_evaluator_would(monkeypatch) -> None:
+    """The fast path may not move a held-out prediction."""
+    data = _shared_fixture(seed=65)
+    settings = pp.FitSettings(
+        kind=pp.KIND_TREES, isotonic=pp.ISOTONIC_PER_SEASON,
+        tree_params={"n_estimators": 30, "min_data_in_leaf": 20},
+    )
+
+    def run():
+        return pp.out_of_fold_predictions(
+            data["features"], data["truth"], data["leads"],
+            month=data["month"], settings=settings, design_leads=data["leads"],
+        )["out_of_fold"]
+
+    fast = run()
+    monkeypatch.setattr(
+        postprocess_trees.TreeEnsemble, "attach_booster",
+        lambda self, booster, threads=0: None,
+    )
+    for lead, values in run().items():
+        np.testing.assert_allclose(fast[lead], values, rtol=0, atol=1e-12)
+
+
+@pytest.mark.skipif(
+    not postprocess_trees.lightgbm_available(), reason="needs .venv-fit",
+)
+def test_the_model_a_fit_returns_scores_with_numpy() -> None:
+    data = _shared_fixture(seed=66)
+    model = pp.fit_postprocess(
+        data["features"], data["truth"], data["leads"],
+        design_leads=data["leads"],
+        settings=pp.FitSettings(
+            kind=pp.KIND_TREES,
+            tree_params={"n_estimators": 10, "min_data_in_leaf": 20},
+        ),
+    )
+    for lead_model in model.models.values():
+        assert "_booster" not in lead_model.trees.__dict__

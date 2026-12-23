@@ -49,6 +49,7 @@ __all__ = [
     "reliability_bins",
     "roc_auc",
     "pr_auc",
+    "paired_day_score_bootstrap",
     "crps_ensemble",
     "rank_histogram",
     "field_correlation",
@@ -552,6 +553,129 @@ def paired_block_bootstrap(
     )
 
 
+def paired_day_score_bootstrap(
+    day: np.ndarray,
+    p_a: np.ndarray,
+    p_b: np.ndarray,
+    y: np.ndarray,
+    score: str,
+    *,
+    n_resamples: int = 500,
+    seed: int = 0,
+    ci: float = 0.95,
+) -> tuple[float, float, float]:
+    """:func:`paired_block_bootstrap` for ``bss`` or ``pr_auc``, by weights.
+
+    The same resamples and the same numbers (to float noise) as pooling the
+    drawn days and calling :func:`brier_decomposition` or :func:`pr_auc` on
+    them. A day drawn k times is a day with weight k, so the rows are sorted
+    ONCE instead of once per resample: on 5.4 million rows the sorting was
+    most of two hours per fit. BSS needs only three sums per day.
+    """
+    if score not in ("bss", "pr_auc"):
+        raise ValueError(f"score must be 'bss' or 'pr_auc', got {score!r}")
+    if not 0.0 < ci < 1.0:
+        raise ValueError(f"ci must be in (0, 1), got {ci}")
+    if n_resamples < 1:
+        raise ValueError(f"n_resamples must be >= 1, got {n_resamples}")
+    days, code = np.unique(np.asarray(day).reshape(-1), return_inverse=True)
+    n = int(days.size)
+    if n == 0:
+        return float("nan"), float("nan"), float("nan")
+    make = _day_weighted_bss if score == "bss" else _day_weighted_pr_auc
+    arm_a, arm_b = make(code, n, p_a, y), make(code, n, p_b, y)
+
+    ones = np.ones(n, dtype=np.float64)
+    point = arm_a(ones) - arm_b(ones)
+    rng = np.random.default_rng(seed)
+    values = np.empty(n_resamples, dtype=np.float64)
+    for r in range(n_resamples):
+        drawn = np.bincount(rng.integers(0, n, size=n), minlength=n)
+        weight = drawn.astype(np.float64)
+        values[r] = arm_a(weight) - arm_b(weight)
+    return _interval(point, values, ci)
+
+
+def _finite_scored(
+    code: np.ndarray, p: np.ndarray, y: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Day code, probability and outcome of the pairs a score would use."""
+    prob = np.asarray(p, dtype=np.float64).reshape(-1)
+    outcome = np.asarray(y, dtype=np.float64).reshape(-1)
+    if not code.size == prob.size == outcome.size:
+        raise ValueError(
+            f"day, p and y differ in length: {code.size}, {prob.size}, "
+            f"{outcome.size}"
+        )
+    keep = np.isfinite(prob) & np.isfinite(outcome)
+    code, prob, outcome = code[keep], prob[keep], outcome[keep]
+    if outcome.size:
+        _check_binary(outcome)
+    return code, prob, outcome
+
+
+def _day_weighted_bss(
+    code: np.ndarray, n_days: int, p: np.ndarray, y: np.ndarray,
+) -> Callable[[np.ndarray], float]:
+    code, prob, outcome = _finite_scored(code, p, y)
+    if prob.size:
+        prob = _check_probability(prob)
+    count = np.bincount(code, minlength=n_days).astype(np.float64)
+    wet = np.bincount(code, weights=outcome, minlength=n_days)
+    error = np.bincount(code, weights=(prob - outcome) ** 2, minlength=n_days)
+
+    def at(weight: np.ndarray) -> float:
+        total = float(weight @ count)
+        if total <= 0.0:
+            return float("nan")
+        base = float(weight @ wet) / total
+        uncertainty = base * (1.0 - base)
+        if uncertainty <= 0.0:
+            return float("nan")
+        return 1.0 - float(weight @ error) / total / uncertainty
+
+    return at
+
+
+def _day_weighted_pr_auc(
+    code: np.ndarray, n_days: int, p: np.ndarray, y: np.ndarray,
+) -> Callable[[np.ndarray], float]:
+    code, prob, outcome = _finite_scored(code, p, y)
+    order = np.argsort(-prob, kind="mergesort")
+    scores, code = prob[order], code[order]
+    label = outcome[order]
+    # One point per distinct score, exactly as :func:`pr_auc` has it. A
+    # score whose days were not drawn adds no recall, so it adds nothing.
+    last = np.r_[np.nonzero(np.diff(scores))[0], scores.size - 1]
+
+    def at(weight: np.ndarray) -> float:
+        if scores.size == 0:
+            return float("nan")
+        row = weight[code]
+        seen = np.cumsum(row)[last]
+        tp = np.cumsum(row * label)[last]
+        n_pos = float(tp[-1])
+        if n_pos <= 0.0:
+            return float("nan")
+        precision = np.divide(tp, seen, out=np.zeros_like(tp), where=seen > 0)
+        return float(np.sum(np.diff(np.r_[0.0, tp / n_pos]) * precision))
+
+    return at
+
+
+def _interval(
+    point: float, values: np.ndarray, ci: float,
+) -> tuple[float, float, float]:
+    """``(point, lo, hi)``: the percentile interval over the finite draws."""
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
+        return float(point), float("nan"), float("nan")
+    alpha = (1.0 - ci) / 2.0
+    lo = float(np.percentile(finite, 100.0 * alpha))
+    hi = float(np.percentile(finite, 100.0 * (1.0 - alpha)))
+    return float(point), lo, hi
+
+
 def _bootstrap(
     block_sets: list[list[Any]],
     combine: Callable[[list[list[Any]]], float],
@@ -575,13 +699,7 @@ def _bootstrap(
     for r in range(n_resamples):
         idx = rng.integers(0, n, size=n)
         values[r] = combine([[bs[i] for i in idx] for bs in block_sets])
-    finite = values[np.isfinite(values)]
-    if finite.size == 0:
-        return float(point), float("nan"), float("nan")
-    alpha = (1.0 - ci) / 2.0
-    lo = float(np.percentile(finite, 100.0 * alpha))
-    hi = float(np.percentile(finite, 100.0 * (1.0 - alpha)))
-    return float(point), lo, hi
+    return _interval(point, values, ci)
 
 
 # ---------------------------------------------------------------------------

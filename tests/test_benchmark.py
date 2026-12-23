@@ -23,6 +23,7 @@ from dmi_nowcast_core.benchmark import (
     decorrelation_time,
     field_correlation,
     paired_block_bootstrap,
+    paired_day_score_bootstrap,
     pr_auc,
     rank_histogram,
     roc_auc,
@@ -533,3 +534,87 @@ def test_stall_diagnostic_validation():
         stall_diagnostic(field, field, field, pixel_km=0.5, dt_min=0.0)
     with pytest.raises(ValueError):
         stall_diagnostic(field, field, np.zeros((3, 3)), pixel_km=0.5, dt_min=10.0)
+
+
+# --- the day-weighted bootstrap is the block bootstrap, faster ------------
+
+
+def _two_forecasts(seed: int = 3, n: int = 6000, days: int = 40):
+    rng = np.random.default_rng(seed)
+    day = 20_000 + rng.integers(0, days, n)
+    z = rng.normal(size=n) + rng.normal(size=days)[day - 20_000]
+    y = (rng.random(n) < 1 / (1 + np.exp(-(z - 2)))).astype(float)
+
+    def forecast(noise: float) -> np.ndarray:
+        # Two decimals, so tied scores are the rule and not the exception.
+        shifted = z - 2 + noise * rng.normal(size=n)
+        return np.round(1 / (1 + np.exp(-shifted)), 2)
+
+    return day, forecast(0.3), forecast(1.0), y
+
+
+@pytest.mark.parametrize("score", ["bss", "pr_auc"])
+def test_day_weights_give_the_block_bootstraps_numbers(score):
+    day, a, b, y = _two_forecasts()
+    blocks = [
+        [(p[day == d], y[day == d]) for d in np.unique(day)] for p in (a, b)
+    ]
+
+    def pooled(sample):
+        p = np.concatenate([s[0] for s in sample])
+        o = np.concatenate([s[1] for s in sample])
+        return pr_auc(p, o) if score == "pr_auc" else brier_decomposition(p, o)["bss"]
+
+    slow = paired_block_bootstrap(*blocks, pooled, n_resamples=60, seed=7)
+    fast = paired_day_score_bootstrap(day, a, b, y, score, n_resamples=60, seed=7)
+    assert fast == pytest.approx(slow, abs=1e-12)
+    assert slow[1] < slow[2]
+
+
+@pytest.mark.parametrize("score", ["bss", "pr_auc"])
+def test_day_weights_survive_resamples_without_any_rain(score):
+    """Few days, all rain on one of them: many draws have no positive."""
+    day = np.repeat([1, 2, 3], 50)
+    rng = np.random.default_rng(0)
+    y = ((day == 2) & (rng.random(150) < 0.4)).astype(float)
+    a, b = rng.random(150), rng.random(150)
+    blocks = [[(p[day == d], y[day == d]) for d in (1, 2, 3)] for p in (a, b)]
+
+    def pooled(sample):
+        p = np.concatenate([s[0] for s in sample])
+        o = np.concatenate([s[1] for s in sample])
+        return pr_auc(p, o) if score == "pr_auc" else brier_decomposition(p, o)["bss"]
+
+    slow = paired_block_bootstrap(*blocks, pooled, n_resamples=80, seed=1)
+    fast = paired_day_score_bootstrap(day, a, b, y, score, n_resamples=80, seed=1)
+    assert fast == pytest.approx(slow, abs=1e-12)
+
+
+def test_day_weights_drop_the_pairs_the_scores_drop():
+    day, a, b, y = _two_forecasts(seed=4)
+    holed = a.copy()
+    holed[::17] = np.nan
+    keep = np.isfinite(holed)
+    point, _, _ = paired_day_score_bootstrap(
+        day, holed, b, y, "bss", n_resamples=5,
+    )
+    assert point == pytest.approx(
+        brier_decomposition(holed[keep], y[keep])["bss"]
+        - brier_decomposition(b, y)["bss"], abs=1e-12,
+    )
+
+
+def test_day_weights_refuse_what_they_cannot_answer():
+    day, a, b, y = _two_forecasts(n=50, days=3)
+    for bad in (
+        dict(score="roc"), dict(score="bss", ci=1.5),
+        dict(score="bss", n_resamples=0),
+    ):
+        with pytest.raises(ValueError):
+            paired_day_score_bootstrap(day, a, b, y, **bad)
+    with pytest.raises(ValueError):
+        paired_day_score_bootstrap(day, a[:-1], b, y, "bss")
+    empty = np.empty(0)
+    assert all(math.isnan(v) for v in paired_day_score_bootstrap(
+        empty, empty, empty, empty, "bss",
+    ))

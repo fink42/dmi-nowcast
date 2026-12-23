@@ -1817,6 +1817,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="paired day-block bootstrap resamples; 0 skips CIs")
     p.add_argument("--ci", type=float, default=bench.DEFAULT_CI)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--fold-cache", type=Path, default=None,
+                   help="save every finished fold here and reuse it when the "
+                        "same fit is started again; safe to share between "
+                        "fits, since a fold is only read back for the exact "
+                        "same rows, settings and code")
     p.add_argument("--write-back", type=Path, default=None,
                    help="copy the run here with the OUT-OF-FOLD "
                         "probabilities added as p_post_<lead> (p_onset_<lead> "
@@ -2026,6 +2031,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_resamples=int(args.resamples), seed=int(args.seed), ci=float(args.ci),
         settings=settings, baseline_settings=baseline_config,
         baseline_label=str(args.baseline), log=log,
+        fold_cache=args.fold_cache,
     )
     # The rows the table above scored: whichever baseline it was paired
     # against decides them, and the curve and the ablation are read
@@ -2066,6 +2072,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings=arm_settings,
             baseline_settings=baseline_config,
             baseline_label=str(args.baseline), log=None,
+            fold_cache=args.fold_cache,
         )
         arms.append({
             "model": label, "fit": arm_settings.to_json(),

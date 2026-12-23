@@ -393,7 +393,33 @@ class TreeEnsemble:
 
     def predict_proba(self, design: np.ndarray) -> np.ndarray:
         """The ensemble's probability per row — LightGBM's ``predict``."""
+        attached = self.__dict__.get("_booster")
+        if attached is not None:
+            booster, threads = attached
+            return np.asarray(
+                booster.predict(
+                    np.asarray(design, dtype=np.float64), num_threads=threads,
+                ),
+                dtype=np.float64,
+            )
         return _sigmoid(self.raw_score(design))
+
+    # -- fit-time scoring ---------------------------------------------------
+
+    def attach_booster(self, booster: Any, *, threads: int = 0) -> None:
+        """Score through LightGBM itself until :meth:`detach_booster`.
+
+        For the FIT only. Calibration scores every training row, four
+        million of them per fold, and the numpy walker below is one core:
+        it was 80 % of a full-year fit (2026-12-23). The two agree to
+        1.1e-16. Never persisted, and detached from a model before it is
+        returned, so what is served is always the numpy evaluator.
+        """
+        object.__setattr__(self, "_booster", (booster, int(threads)))
+
+    def detach_booster(self) -> None:
+        """Back to the numpy evaluator. Harmless when nothing is attached."""
+        self.__dict__.pop("_booster", None)
 
     # -- persistence --------------------------------------------------------
 
@@ -548,6 +574,10 @@ def fit_trees(
     strictly more than the training-mean imputation the logistic has to
     make do with.
 
+    The ensemble comes back with its booster attached, so the caller's
+    calibration pass scores at LightGBM's speed
+    (:meth:`TreeEnsemble.attach_booster`).
+
     Returns ``{"ensemble", "n", "base_rate", "params", "n_trees"}``, the
     same shape :func:`~dmi_nowcast_core.postprocess.fit_logistic` returns
     so the caller's bookkeeping is the same either way.
@@ -637,6 +667,8 @@ def fit_trees(
         booster, feature_names=names,
         params={"num_boost_round": rounds, **settings},
     )
+    booster.free_dataset()
+    ensemble.attach_booster(booster, threads=int(threads))
     return {
         "ensemble": ensemble,
         "booster": booster,

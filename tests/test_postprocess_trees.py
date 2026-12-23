@@ -350,8 +350,42 @@ def test_the_numpy_evaluator_matches_lightgbms_own_predict() -> None:
     """
     design, _y, result = _fitted()
     theirs = result["booster"].predict(design)
+    # The fit hands the ensemble back scoring through LightGBM; this test is
+    # about the evaluator the service runs.
+    result["ensemble"].detach_booster()
     mine = result["ensemble"].predict_proba(design)
     assert float(np.max(np.abs(mine - theirs))) < 1e-6
+
+
+@needs_lightgbm
+def test_a_fitted_ensemble_scores_through_lightgbm_until_detached(
+    monkeypatch,
+) -> None:
+    design, _y, result = _fitted(seed=5)
+    ensemble = result["ensemble"]
+    walked: list[int] = []
+    numpy_score = pt.TreeEnsemble.raw_score
+
+    def counted(self, rows):
+        walked.append(len(rows))
+        return numpy_score(self, rows)
+
+    monkeypatch.setattr(pt.TreeEnsemble, "raw_score", counted)
+    fast = ensemble.predict_proba(design)
+    assert walked == []
+    ensemble.detach_booster()
+    slow = ensemble.predict_proba(design)
+    assert walked == [len(design)]
+    assert float(np.max(np.abs(fast - slow))) < 1e-12
+    ensemble.detach_booster()  # twice is harmless
+
+
+@needs_lightgbm
+def test_an_attached_booster_is_not_part_of_the_document() -> None:
+    _design, _y, result = _fitted(seed=6)
+    attached = result["ensemble"].dumps()
+    result["ensemble"].detach_booster()
+    assert result["ensemble"].dumps() == attached
 
 
 @needs_lightgbm

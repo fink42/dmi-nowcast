@@ -92,19 +92,22 @@ Conventions
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
 from .benchmark import (
     brier_decomposition,
-    paired_block_bootstrap,
+    paired_day_score_bootstrap,
     pr_auc,
     reliability_bins,
     roc_auc,
@@ -4832,6 +4835,10 @@ def fit_postprocess(
             shared_trees=shared_trees,
             shared_logistic=shared_logistic,
         )
+    # The model that leaves here is the one that is served: numpy only.
+    for ensemble in (shared_trees, *(m.trees for m in models.values())):
+        if ensemble is not None:
+            ensemble.detach_booster()
     stamp = (fitted_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
     provenance = dict(training or {"rows": n})
     provenance.setdefault("settings", chosen.to_json())
@@ -5024,43 +5031,6 @@ def _scores(p: np.ndarray, y: np.ndarray) -> dict[str, Any]:
     return out
 
 
-def _blocks(
-    day: np.ndarray, p: np.ndarray, y: np.ndarray,
-) -> dict[int, tuple[np.ndarray, np.ndarray]]:
-    """``{epoch day: (p, y)}`` as slices of one sorted copy.
-
-    Sorted once and sliced rather than masked per day: the bootstrap draws
-    hundreds of samples of every day and a mask per draw would copy the
-    whole array every time.
-    """
-    order = np.argsort(day, kind="stable")
-    days = day[order]
-    ps, ys = p[order], y[order]
-    edges = np.flatnonzero(np.diff(days)) + 1
-    starts = np.r_[0, edges]
-    ends = np.r_[edges, days.size]
-    return {
-        int(days[start]): (ps[start:end], ys[start:end])
-        for start, end in zip(starts, ends)
-    }
-
-
-def _bss_of(blocks: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
-    if not blocks:
-        return float("nan")
-    p = np.concatenate([b[0] for b in blocks])
-    y = np.concatenate([b[1] for b in blocks])
-    return float(brier_decomposition(p, y, n_bins=N_BINS)["bss"])
-
-
-def _pr_auc_of(blocks: Sequence[tuple[np.ndarray, np.ndarray]]) -> float:
-    if not blocks:
-        return float("nan")
-    p = np.concatenate([b[0] for b in blocks])
-    y = np.concatenate([b[1] for b in blocks])
-    return float(pr_auc(p, y))
-
-
 def _paired_difference(
     day: np.ndarray,
     post: np.ndarray,
@@ -5080,21 +5050,16 @@ def _paired_difference(
     """
     if n_resamples <= 0 or day.size == 0:
         return None
-    post_blocks = _blocks(day, post, y)
-    base_blocks = _blocks(day, base, y)
-    shared = sorted(set(post_blocks) & set(base_blocks))
-    if not shared:
-        return None
-    a = [post_blocks[d] for d in shared]
-    b = [base_blocks[d] for d in shared]
-    bss = paired_block_bootstrap(
-        a, b, _bss_of, n_resamples=n_resamples, seed=seed, ci=ci,
+    bss = paired_day_score_bootstrap(
+        day, post, base, y, "bss",
+        n_resamples=n_resamples, seed=seed, ci=ci,
     )
-    area = paired_block_bootstrap(
-        a, b, _pr_auc_of, n_resamples=n_resamples, seed=seed + 1, ci=ci,
+    area = paired_day_score_bootstrap(
+        day, post, base, y, "pr_auc",
+        n_resamples=n_resamples, seed=seed + 1, ci=ci,
     )
     return {
-        "days": len(shared),
+        "days": int(np.unique(day).size),
         "bss": [float(v) for v in bss],
         "bss_excludes_zero": _excludes_zero(bss),
         "pr_auc": [float(v) for v in area],
@@ -5121,6 +5086,7 @@ def out_of_fold_predictions(
     folds: "FoldPlan | None" = None,
     train_mask: Callable[[np.ndarray, int], np.ndarray] | None = None,
     log: Callable[[str], None] | None = None,
+    fold_cache: Path | str | None = None,
 ) -> dict[str, Any]:
     """Held-out predictions for one configuration, one fold per (year, month).
 
@@ -5142,6 +5108,12 @@ def out_of_fold_predictions(
     fold" — what :func:`learning_curve` uses to train one fold on a
     subset of its days. It is handed the plan's FIRST axis and the fold's
     value on it, which is the month in both plans that exist.
+
+    ``fold_cache`` is a directory each finished fold is saved in, so a
+    stopped run continues where it was. A saved fold is reused only when
+    the design, the outcomes, the folds, the settings, this code and the
+    LightGBM version are all the ones that wrote it (:class:`_FoldCache`).
+    It cannot be combined with ``train_mask``.
 
     Returns ``{"out_of_fold": {lead: array}, "folds": [...]}``; a row a
     fold could not be fitted for stays NaN.
@@ -5172,9 +5144,27 @@ def out_of_fold_predictions(
         raise ValueError("the fold plan must have one entry per row")
     out_of_fold = {lead: np.full(n, np.nan, dtype=np.float64) for lead in wanted}
     fold_reports: list[dict[str, Any]] = []
+    cache = None
+    if fold_cache is not None:
+        if train_mask is not None:
+            raise ValueError("fold_cache cannot be combined with train_mask")
+        cache = _FoldCache.open(
+            Path(fold_cache), design=design, names=names, outcomes=outcomes,
+            plan=plan, settings=chosen, season=season_ids,
+            stations=station_ids if chosen.station_offsets else None,
+        )
 
     for fold in plan.folds():
         test = plan.test_mask(fold)
+        saved = None if cache is None else cache.load(fold, wanted)
+        if saved is not None:
+            values_by_lead, entry = saved
+            for lead, values in values_by_lead.items():
+                out_of_fold[lead][test] = values
+            fold_reports.append(entry)
+            if log:
+                log(f"fold {entry['fold']}: read from the fold cache")
+            continue
         train = plan.train_mask(fold)
         if train_mask is not None:
             train = train & np.asarray(
@@ -5191,8 +5181,11 @@ def out_of_fold_predictions(
             fold_reports.append(entry)
             continue
         train_design = design[train]
-        standardiser = Standardiser.fit(train_design)
-        if chosen.is_trees:
+        # Trees take the raw design: no means, no scales to work out.
+        standardiser = (
+            None if chosen.is_trees else Standardiser.fit(train_design)
+        )
+        if standardiser is None:
             x_train_all, x_test = train_design, design[test]
         else:
             x_train_all = standardiser.transform(train_design)
@@ -5248,9 +5241,12 @@ def out_of_fold_predictions(
         # the out-of-fold numbers this returns are written back as
         # ``p_post_<lead>`` and scored, and scoring a number the service
         # would never serve is a measurement of nothing.
-        for lead, values in enforce_lead_monotonic(held).items():
+        held = enforce_lead_monotonic(held)
+        for lead, values in held.items():
             out_of_fold[lead][test] = values
         fold_reports.append(entry)
+        if cache is not None:
+            cache.save(fold, held, entry)
         if log:
             log(
                 f"fold {entry['fold']}: {entry['n_train']} train / "
@@ -5258,6 +5254,100 @@ def out_of_fold_predictions(
             )
     del design
     return {"out_of_fold": out_of_fold, "folds": fold_reports, "names": names}
+
+
+class _FoldCache:
+    """Finished folds on disk, in a directory named after everything that
+    decided them.
+
+    The name is a hash of the design matrix, the outcomes, the fold plan,
+    the settings, the source of the four modules a fold runs through, and the
+    LightGBM version. Change any of them and the directory is another one,
+    so a stale fold cannot be read: it is simply not found.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    @classmethod
+    def open(
+        cls,
+        base: Path,
+        *,
+        design: np.ndarray,
+        names: Sequence[str],
+        outcomes: Mapping[int, tuple[np.ndarray, np.ndarray]],
+        plan: "FoldPlan",
+        settings: FitSettings,
+        season: np.ndarray | None,
+        stations: np.ndarray | None,
+    ) -> "_FoldCache":
+        digest = hashlib.blake2b(digest_size=16)
+
+        def add(value: Any) -> None:
+            array = np.ascontiguousarray(value)
+            if array.dtype == object:
+                array = array.astype(str)
+            digest.update(f"{array.dtype.str}{array.shape}".encode())
+            digest.update(array.reshape(-1).view(np.uint8))
+
+        version = ""
+        if settings.is_trees:
+            import lightgbm
+
+            version = str(lightgbm.__version__)
+        here = Path(__file__)
+        for source in ("postprocess", "postprocess_trees", "calibrate", "national"):
+            digest.update(here.with_name(f"{source}.py").read_bytes())
+        digest.update(json.dumps(
+            [list(names), settings.to_json(), sorted(outcomes), version],
+            sort_keys=True, default=str,
+        ).encode())
+        add(design)
+        for lead in sorted(outcomes):
+            for part in outcomes[lead]:
+                add(part)
+        for axis in plan.axes:
+            add(axis)
+        for extra in (season, stations):
+            digest.update(b"-" if extra is None else b"+")
+            if extra is not None:
+                add(extra)
+        root = base / digest.hexdigest()
+        root.mkdir(parents=True, exist_ok=True)
+        return cls(root)
+
+    def _path(self, fold: Sequence[int]) -> Path:
+        return self.root / ("_".join(str(int(v)) for v in fold) + ".npz")
+
+    def load(
+        self, fold: Sequence[int], leads: Sequence[int],
+    ) -> tuple[dict[int, np.ndarray], dict[str, Any]] | None:
+        path = self._path(fold)
+        if not path.exists():
+            return None
+        with np.load(path, allow_pickle=False) as stored:
+            entry = json.loads(str(stored["entry"]))
+            held = {
+                int(lead): stored[f"p_{int(lead)}"] for lead in leads
+                if f"p_{int(lead)}" in stored
+            }
+        return held, entry
+
+    def save(
+        self,
+        fold: Sequence[int],
+        held: Mapping[int, np.ndarray],
+        entry: Mapping[str, Any],
+    ) -> None:
+        path = self._path(fold)
+        partial = path.with_suffix(".part")
+        with open(partial, "wb") as handle:
+            np.savez(
+                handle, entry=np.asarray(json.dumps(entry)),
+                **{f"p_{int(lead)}": v for lead, v in held.items()},
+            )
+        os.replace(partial, path)
 
 
 def _design_context(
@@ -5298,6 +5388,7 @@ def leave_one_month_out(
     baseline_settings: FitSettings | None = None,
     baseline_label: str = "curve",
     stations: Any | None = None,
+    fold_cache: Path | str | None = None,
 ) -> dict[str, Any]:
     """Out-of-fold scores for the post-processor and its baseline.
 
@@ -5316,6 +5407,9 @@ def leave_one_month_out(
     baseline:
         ``{lead: p_rain_<lead> array}``, the curve-calibrated probability.
         Ignored when ``baseline_settings`` is given.
+    fold_cache:
+        Directory for finished folds, of the model and of a refitted
+        baseline alike (see :func:`out_of_fold_predictions`).
     baseline_settings:
         Fit a MODEL as the baseline instead, on the same folds — the v1
         design and the shipped logistic (``--baseline refit-v1``) is the
@@ -5348,6 +5442,7 @@ def leave_one_month_out(
     held = out_of_fold_predictions(
         rows, truth, wanted, month=month, settings=chosen,
         design_leads=in_design, stations=stations, folds=folds, log=log,
+        fold_cache=fold_cache,
     )
     out_of_fold = held["out_of_fold"]
     fold_reports = held["folds"]
@@ -5360,6 +5455,7 @@ def leave_one_month_out(
             rows, truth, wanted, month=month,
             settings=baseline_settings.validate(),
             design_leads=in_design, stations=stations, folds=folds, log=None,
+            fold_cache=fold_cache,
         )["out_of_fold"]
 
     if strata is None:
