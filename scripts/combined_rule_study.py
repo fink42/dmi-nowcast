@@ -45,9 +45,12 @@ today's rule, instead of the best F1.
 
 ``--out-thresholds FILE`` writes the chosen AND cells, with a single p_post
 limit per lead for the fallback and the all-clear, as a
-``push_thresholds.json``. Under the radar truth it names the two models the
-limits belong to (``--wet-model`` / ``--onset-model``: the files that will be
-installed).
+``push_thresholds.json``. ``--single-pct`` sets that single limit by hand:
+picked like the rule it only follows the number of warnings, and on
+probabilities that run high it lands where the all-clear would say "no longer
+expected" at an 80 % chance of rain. Under the radar truth the file names the
+two models the limits belong to (``--wet-model`` / ``--onset-model``: the
+files that will be installed).
 
 The sanity gate holds the replay against the counts of the September 2026
 archive the study was written on. It runs on that archive only.
@@ -189,12 +192,14 @@ def parse_grid(text: str) -> tuple[int, ...]:
 def build_cells(leads: Sequence[int], blend: bool = False, *,
                 served: Mapping[int, tuple[int, int]] | None = None,
                 a_grid: Sequence[int] = A_GRID, b_grid: Sequence[int] = B_GRID,
-                single: bool = False) -> list[tuple]:
+                single: bool = False, single_pct: int | None = None) -> list[tuple]:
     """Cells ``(lead, family, x, y)``; x/y are percent (blend: x = w).
 
     ``single`` adds the family ``post``, ``p_post >= y`` over ``b_grid``:
-    where the single limit of a thresholds file comes from.
+    where the single limit of a thresholds file comes from. ``single_pct``
+    leaves that family the one given cell.
     """
+    singles = [b for b in b_grid if b > 0] if single_pct is None else [single_pct]
     cells = []
     for lead in leads:
         cells.append((lead, "served", *(served or {}).get(lead, (0, SERVED_PCT.get(lead, 0)))))
@@ -202,7 +207,7 @@ def build_cells(leads: Sequence[int], blend: bool = False, *,
         cells += [(lead, "or", a, b) for a in a_grid for b in b_grid]
         cells += [(lead, "and", a, b) for a in a_grid for b in b_grid]
         if single:
-            cells += [(lead, "post", 0, b) for b in b_grid if b > 0]
+            cells += [(lead, "post", 0, b) for b in singles]
         if blend:
             cells += [(lead, "blend", w, t) for w in BLEND_W for t in BLEND_T]
     return cells
@@ -793,6 +798,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "than today's rule")
     ap.add_argument("--out-thresholds", type=Path, default=None,
                     help="also write the chosen limits as a push_thresholds.json")
+    ap.add_argument("--single-pct", type=int, default=None,
+                    help="the file's single p_post limit at every lead (the "
+                         "all-clear's, and the rule without p_onset), instead "
+                         "of the one picked over --b-grid")
     ap.add_argument("--wet-model", type=Path, default=None,
                     help="the postprocess.json these limits belong to")
     ap.add_argument("--onset-model", type=Path, default=None,
@@ -832,6 +841,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         a_grid, b_grid = parse_grid(args.a_grid), parse_grid(args.b_grid)
         if min(a_grid) < 1:
             raise ValueError("--a-grid starts at 1: 0 is no onset rule at all")
+        if args.single_pct is not None and not 0 < args.single_pct < 100:
+            raise ValueError("--single-pct is a whole percent in (0, 100)")
         if not args.render_only:
             missing = [lead for lead in leads if lead not in served]
             if missing:
@@ -906,7 +917,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     single = args.out_thresholds is not None
     cells = build_cells(leads, blend=args.blend, served=served,
-                        a_grid=a_grid, b_grid=b_grid, single=single)
+                        a_grid=a_grid, b_grid=b_grid, single=single,
+                        single_pct=args.single_pct)
     pick = PICKERS[args.pick]
     if args.gate_only:
         cells = [c for c in cells if c[1] == "served"

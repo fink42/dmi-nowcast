@@ -302,6 +302,15 @@ def test_a_radar_study_writes_limits_for_its_two_models(radar_rows: Path, monkey
     assert limits_match(doc, LoadedModels(
         "radar", "2026-12-28T10:00:00+00:00", "radar", "2026-12-28T11:00:00+00:00"))
 
+    # The single limit set by hand, off the grid: the rule itself is unmoved.
+    both = [*args, "--wet-model", str(wet), "--onset-model", str(onset)]
+    assert study.main([*both, "--single-pct", "0"]) == 2
+    assert study.main([*both, "--single-pct", "45"]) == 0
+    by_hand = load_thresholds(limits)
+    assert by_hand is not None
+    assert onset_rule(by_hand, 30) == (tuple(best["cell"])[0], 45)
+    assert by_hand["leads"]["30"]["warnings"] == doc["leads"]["30"]["warnings"]
+
 
 def test_a_model_of_another_truth_is_refused(tmp_path: Path, capsys):
     gauge = _model_file(tmp_path / "w.json", "wet", None, "2026-09-24T10:00:00+00:00")
