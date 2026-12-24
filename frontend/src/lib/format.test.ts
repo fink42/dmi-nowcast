@@ -329,9 +329,8 @@ describe('headline', () => {
  *
  * Since 2026-09-11 the site serves the gauge-trained post-processed model:
  * the panel's bars, the "within 20 min" line and the push notification are
- * all meant to be about that one number. The preference is per LEAD, not per
- * point — a model may be fitted for some horizons and not others, and a bar
- * chart mixing the two without saying so would be a chart of two claims.
+ * all meant to be about that one number. Every bar comes from one model: a
+ * lead it does not answer for is left out, not filled in from the curve.
  */
 describe('servedProbabilities', () => {
 	const forecast = (perLead: LeadProbability[]): PointForecast => ({
@@ -379,18 +378,36 @@ describe('servedProbabilities', () => {
 		expect(out.source).toBe('curve');
 	});
 
-	it('falls back per lead, and still names the model', () => {
+	it('leaves out the 10-minute bar when it would come from another model', () => {
+		// The gauge-fitted model starts at 20 minutes. The curve's 45 % at 10
+		// beside its 30 % at 20 is what used to be on screen.
+		const mixed = forecast([
+			{ leadMin: 10, pRain: 0.45, pPost: null },
+			{ leadMin: 20, pRain: 0.5, pPost: 0.3 },
+			{ leadMin: 30, pRain: 0.6, pPost: 0.4 }
+		]);
+		const out = servedProbabilities(mixed);
+		expect(out.leads).toEqual([
+			{ leadMin: 10, pRain: null },
+			{ leadMin: 20, pRain: 0.3 },
+			{ leadMin: 30, pRain: 0.4 }
+		]);
+		expect(out.source).toBe('postprocess');
+		// Nor may the highlighted line pick up the number that was left out.
+		expect(probabilityWithin(mixed, 10)).toEqual({ leadMin: 20, pRain: 0.3 });
+	});
+
+	it('shows the 10-minute bar when the same model answers for it', () => {
 		const out = servedProbabilities(
 			forecast([
-				{ leadMin: 10, pRain: 0.9, pPost: 0.42 },
-				{ leadMin: 60, pRain: 0.95, pPost: null }
+				{ leadMin: 10, pRain: 0.45, pPost: 0.2 },
+				{ leadMin: 20, pRain: 0.5, pPost: 0.3 }
 			])
 		);
 		expect(out.leads).toEqual([
-			{ leadMin: 10, pRain: 0.42 },
-			{ leadMin: 60, pRain: 0.95 }
+			{ leadMin: 10, pRain: 0.2 },
+			{ leadMin: 20, pRain: 0.3 }
 		]);
-		expect(out.source).toBe('postprocess');
 	});
 
 	it('keeps a model zero, which is a forecast rather than a gap', () => {

@@ -1151,7 +1151,7 @@ class TestFeatureColumns:
                 raw = row[f"raw_frac_{lead}"]
                 assert raw is None or 0.0 <= raw <= 1.0
             assert row["obs_max_5km_mm_h"] >= 0.0
-            # The disc maximum cannot be below the block p90 at its centre.
+            # The disc maximum cannot be below the 1 km p90 at its centre.
             assert row["obs_max_5km_mm_h"] >= row["observed_mm_h"] - 1e-3
             assert row["stalled_share"] is None or 0.0 <= row["stalled_share"] <= 1.0
             assert row["bulk_kmh"] >= 0.0

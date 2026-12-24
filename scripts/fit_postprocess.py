@@ -110,6 +110,17 @@ label, ``--write-back`` writes ``p_onset_<lead>`` instead of
 ``p_post_<lead>``, and the artefact says ``"target": "onset"``.
 ``--onset-rows dry`` restricts training AND scoring to the dry-60 rows.
 
+``--truth gauge|radar`` decides who says what happened. ``gauge`` (the
+default) is everything above. ``radar`` reads both outcomes off the radar at
+the row's own place, by the one definition in
+``dmi_nowcast_core.radar_truth``: ``wet`` is 0.5 mm/h or more in a frame
+stamped in ``(t, t+L]``, ``onset`` is a wet frame after 60 known dry minutes
+in ``(t, t+L+10]``, and a window with a missing frame and no rain in it is
+excluded. The series is the rows' own ``observed_mm_h``, so no gauge store is
+read and ``--corpus-dir`` is not needed; the dry subset is the radar's too,
+and no station is excluded. The artefact then carries a ``truth`` block.
+With ``--drop-families gauge,neighbour`` the run needs no gauge columns.
+
 Everything is reported twice: on all rows, and on the **dry** subset —
 rows whose gauge was dry for the hour before the decision instant. A
 model that wins only on rows where it was already raining has not won.
@@ -167,11 +178,21 @@ from dmi_nowcast_core import postprocess as pp  # noqa: E402
 from dmi_nowcast_core.postprocess_trees import (  # noqa: E402
     DEFAULT_TREE_PARAMS,
 )
+from dmi_nowcast_core.radar_truth import (  # noqa: E402
+    RADAR_DRY_MIN,
+    RADAR_START_TOLERANCE_MIN,
+    RADAR_WET_MM_H,
+    RadarSeries,
+    radar_series,
+    truth_header,
+)
 from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_DRY_MIN,
     DEFAULT_MIN_KNOWN_SLOTS,
     DEFAULT_ONSET_MIN_MM,
     DEFAULT_TOLERANCE_MIN,
+    MODEL_ONSET_COLUMN,
+    MODEL_WET_COLUMN,
     check_silent_share,
 )
 from dmi_nowcast_sidecar.threshold_sweep import (  # noqa: E402
@@ -221,6 +242,11 @@ BASELINE_REFIT_V1 = "refit-v1"
 TARGET_WET = pp.TARGET_WET
 TARGET_ONSET = pp.TARGET_ONSET
 TARGET_CHOICES: tuple[str, ...] = pp.TARGETS
+
+#: ``--truth`` values: who says what happened.
+TRUTH_GAUGE = pp.TRUTH_GAUGE
+TRUTH_RADAR = pp.TRUTH_RADAR
+TRUTH_CHOICES: tuple[str, ...] = pp.TRUTH_KINDS
 
 #: ``--onset-rows`` values. ``all`` keeps every gradable row, including the
 #: ones whose gauge was wet in the hour before — the model has to learn
@@ -354,11 +380,19 @@ def load_rows(
     *,
     stations: Sequence[str] | None,
     log,
+    skip_families: Sequence[str] = (),
 ) -> dict:
-    """Decision rows as numpy columns, deduplicated the report's way."""
+    """Decision rows as numpy columns, deduplicated the report's way.
+
+    ``skip_families`` are feature families nothing in this run reads; their
+    columns are left on disk.
+    """
     return bench.load_probabilities(
         run_dirs, leads, stations=stations,
-        extra_columns=feature_source_columns(design_leads),
+        extra_columns=[
+            name for name in feature_source_columns(design_leads)
+            if pp.feature_family(name) not in skip_families
+        ],
         log=log,
     )
 
@@ -499,6 +533,41 @@ def build_onset_truth(
     return out
 
 
+def radar_series_of(rows: Mapping[str, Any]) -> tuple[RadarSeries, np.ndarray]:
+    """``(series, its station index per row)`` from the rows' own radar."""
+    names = np.asarray(rows["stations"], dtype=str)
+    codes = np.asarray(rows["station"], dtype=np.int64)
+    series = radar_series(
+        names[codes], rows["radar_ts"], rows["extra"]["observed_mm_h"],
+    )
+    return series, series.station_index(names)[codes]
+
+
+def build_radar_truth(
+    rows: Mapping[str, Any],
+    series: RadarSeries,
+    station_index: np.ndarray,
+    leads: Sequence[int],
+    *,
+    target: str,
+    restrict: np.ndarray | None = None,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """``{lead: (outcome, usable)}`` by the radar's own definition.
+
+    ``restrict`` narrows the usable rows (``--onset-rows dry``).
+    """
+    outcome = (
+        series.start_outcome if target == TARGET_ONSET else series.wet_outcome
+    )
+    out: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    for lead in leads:
+        y, usable = outcome(station_index, rows["t"], int(lead))
+        if restrict is not None:
+            usable = usable & np.asarray(restrict, dtype=bool)
+        out[int(lead)] = (y, usable)
+    return out
+
+
 def target_counts(
     truth: Mapping[int, tuple[np.ndarray, np.ndarray]], n: int,
 ) -> dict[str, dict[str, Any]]:
@@ -545,9 +614,19 @@ def _strip_arrays(evaluation: Mapping[str, Any]) -> dict:
     return {k: v for k, v in evaluation.items() if k not in _ARRAY_KEYS}
 
 
+def _by_radar(settings: Mapping[str, Any]) -> bool:
+    return settings.get("truth", TRUTH_GAUGE) == TRUTH_RADAR
+
+
 def render_markdown(report: Mapping[str, Any]) -> str:
-    lines: list[str] = ["# Gauge-trained post-processing (Phase H, H-P)", ""]
     settings = report["settings"]
+    radar = _by_radar(settings)
+    #: What a row's dry spell and rain were read from.
+    judge = "place" if radar else "gauge"
+    lines: list[str] = [
+        f"# {'Radar' if radar else 'Gauge'}-trained post-processing "
+        "(Phase H, H-P)", "",
+    ]
     baseline_name = str(settings.get("baseline", BASELINE_CURVE))
     lines += [
         f"Generated {report['generated_at_utc']}.",
@@ -572,9 +651,15 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         "evidence that the difference is real.",
         "",
         "Every comparison is reported twice: on **all** rows, and on the "
-        f"**dry** subset — the rows whose gauge was dry for the "
-        f"{pp.DRY_BEFORE_MIN} minutes before the decision instant. Those "
-        "are the onset-relevant ones: a row whose gauge was already wet "
+        + (
+            "**dry** subset — the rows whose place was dry on the radar for "
+            f"the {RADAR_DRY_MIN} minutes up to the image the forecast "
+            "started from. Those "
+            if radar else
+            "**dry** subset — the rows whose gauge was dry for the "
+            f"{pp.DRY_BEFORE_MIN} minutes before the decision instant. Those "
+        )
+        + f"are the onset-relevant ones: a row whose {judge} was already wet "
         "is one nobody needed a warning for, and pooling them in flatters "
         "every arm equally while hiding which one is better at the thing "
         "a subscriber notices.",
@@ -587,7 +672,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         "| | |",
         "|---|---|",
         f"| runs | {', '.join(settings['run_dirs'])} |",
-        f"| corpus | {settings['corpus_dir']} |",
+        *([] if radar else [f"| corpus | {settings['corpus_dir']} |"]),
         f"| rows | {report['rows']} |",
         f"| dry (onset-relevant) rows | {report.get('dry_rows', 0)} "
         f"({report.get('dry_source', '–')}) |",
@@ -605,8 +690,13 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"| baseline | {baseline_name} |",
         f"| target | {_target_label(settings)} |",
         f"| L2 | {settings['l2']} |",
-        f"| dead gauges | "
-        f"{', '.join(bench._dead_label(r) for r in report['dead_gauges']) or 'none'} |",
+        (
+            f"| truth | the radar: ≥ {RADAR_WET_MM_H} mm/h (p90) within 1 km "
+            "of the place; no station excluded |"
+            if radar else
+            "| dead gauges | "
+            f"{', '.join(bench._dead_label(r) for r in report['dead_gauges']) or 'none'} |"
+        ),
         "",
     ]
     if settings.get("silent_gauge_share"):
@@ -657,6 +747,8 @@ def _target_label(settings: Mapping[str, Any]) -> str:
 def _target_section(report: Mapping[str, Any]) -> list[str]:
     """What every number below is a probability OF."""
     settings = report["settings"]
+    if _by_radar(settings):
+        return _radar_target_section(report)
     if settings.get("target", TARGET_WET) != TARGET_ONSET:
         return [
             "**Target `wet`**: the gauge was wet at some point in "
@@ -686,22 +778,63 @@ def _target_section(report: Mapping[str, Any]) -> list[str]:
         ),
         "",
     ]
+    return lines + _counts_table(report, "onsets", int(tolerance or 0))
+
+
+def _counts_table(
+    report: Mapping[str, Any], positives: str, tolerance: int,
+) -> list[str]:
     counts = report.get("target_counts") or {}
-    if counts:
-        lines += [
-            "| lead | window | gradable rows | onsets | base rate | excluded |",
-            "|---:|---|---:|---:|---:|---:|",
+    if not counts:
+        return []
+    lines = [
+        f"| lead | window | gradable rows | {positives} | base rate | excluded |",
+        "|---:|---|---:|---:|---:|---:|",
+    ]
+    for lead in report["settings"]["leads"]:
+        entry = counts.get(str(lead)) or {}
+        lines.append(
+            f"| {lead} | `(t, t + {int(lead) + tolerance}]` | "
+            f"{entry.get('rows', '–')} | {entry.get('positives', '–')} | "
+            f"{_fmt(entry.get('base_rate'), 4)} | "
+            f"{entry.get('excluded', '–')} |"
+        )
+    return lines + [""]
+
+
+def _radar_target_section(report: Mapping[str, Any]) -> list[str]:
+    """The two outcomes as ``radar_truth`` defines them."""
+    settings = report["settings"]
+    place = (
+        f"rain at the place is ≥ {RADAR_WET_MM_H} mm/h, the 90th percentile "
+        "of the radar pixels within 1 km"
+    )
+    if settings.get("target", TARGET_WET) != TARGET_ONSET:
+        lines = [
+            "**Target `wet`, by the radar**: it rains at the place in at "
+            f"least one radar image stamped in `(t, t + L]`; {place}. "
+            "Excluded: no rain in the window and an image missing from it.",
+            "",
         ]
-        for lead in settings["leads"]:
-            entry = counts.get(str(lead)) or {}
-            lines.append(
-                f"| {lead} | `(t, t + {int(lead) + int(tolerance or 0)}]` | "
-                f"{entry.get('rows', '–')} | {entry.get('positives', '–')} | "
-                f"{_fmt(entry.get('base_rate'), 4)} | "
-                f"{entry.get('excluded', '–')} |"
-            )
-        lines.append("")
-    return lines
+        return lines + _counts_table(report, "wet", 0)
+    lines = [
+        "**Target `onset`, by the radar**: rain starts at the place in an "
+        f"image stamped in `(t, t + L + {RADAR_START_TOLERANCE_MIN}]`, after "
+        f"{RADAR_DRY_MIN} known dry minutes; {place}. 0 when none does and "
+        "every image in the window and in the hour before it is there; "
+        "excluded otherwise. **Every** out-of-fold metric below, the "
+        "baseline arm's included, is scored on this label.",
+        "",
+        (
+            "Rows `all`: rows with rain at the place in the hour before are "
+            "kept, with their label."
+            if settings.get("onset_rows", ONSET_ROWS_ALL) == ONSET_ROWS_ALL else
+            "Rows `dry`: training AND scoring are restricted to the dry "
+            "subset, so the `all` stratum below IS the dry subset."
+        ),
+        "",
+    ]
+    return lines + _counts_table(report, "starts", RADAR_START_TOLERANCE_MIN)
 
 
 def _summary_section(report: Mapping[str, Any]) -> list[str]:
@@ -716,6 +849,9 @@ def _summary_section(report: Mapping[str, Any]) -> list[str]:
         f"## Candidate vs baseline — protocol `{protocol}`",
         "",
         (
+            "Rows stand at the gauge stations but are judged by the radar "
+            "there; the folds hold out a month."
+            if protocol == PROTOCOL_AT_GAUGE and _by_radar(settings) else
             "Rows are gauges and are allowed to be: the model reads the "
             "gauge under the point, and the folds hold out a month."
             if protocol == PROTOCOL_AT_GAUGE else
@@ -926,6 +1062,13 @@ def _reliability_section(report: Mapping[str, Any]) -> list[str]:
         "Ten bins, `[k/10, (k+1)/10)` with `p == 1` in the last — the "
         "project-wide binning. `observed` is the share of those rows "
         + (
+            (
+                "with a rain start on the radar in `(t, t + L + "
+                f"{RADAR_START_TOLERANCE_MIN}]`."
+                if report["settings"].get("target") == TARGET_ONSET else
+                "with rain on the radar inside the lead."
+            )
+            if _by_radar(report["settings"]) else
             "with a gauge onset inside the scorer window `(t, t + L + "
             f"{report['settings'].get('onset_tolerance_min')}]`."
             if report["settings"].get("target") == TARGET_ONSET else
@@ -1139,6 +1282,77 @@ def check_write_back(run_dirs: Sequence[Path], out_dir: Path) -> Path:
     return resolved_out
 
 
+#: The decision-row column that names the model behind each write-back
+#: column (``warning_score.DECISION_COLUMNS``).
+SIGNATURE_COLUMNS: dict[str, str] = {
+    pp.POST_COLUMN_TEMPLATE: MODEL_WET_COLUMN,
+    pp.ONSET_COLUMN_TEMPLATE: MODEL_ONSET_COLUMN,
+}
+
+
+def _lead_columns(names: Sequence[str], template: str) -> list[str]:
+    """The columns of ``names`` that are ``template`` at some lead."""
+    prefix = template.format(lead="")
+    return [
+        name for name in names
+        if name.startswith(prefix) and name[len(prefix):].isdigit()
+    ]
+
+
+def _put(table: Any, name: str, column: Any) -> Any:
+    if name in table.schema.names:
+        table = table.drop_columns([name])
+    return table.append_column(name, column)
+
+
+def _row_seconds(table: Any) -> np.ndarray:
+    import pyarrow as pa
+
+    return np.asarray(
+        table.column("radar_ts").combine_chunks()
+        .cast(pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64,
+    ) // 1_000_000
+
+
+def _keep_other_target(table: Any, target: Path, column_template: str) -> Any:
+    """``table`` with the other target's columns from the copy at ``target``.
+
+    The two targets are fitted one after the other and may be written into
+    one tree. The second is copied from the run again, so what the first
+    wrote there, probabilities and signature, is carried over by
+    ``(radar_ts, station_id)``. It wins over the run's own columns.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not target.is_file():
+        return table
+    there = pq.read_schema(target).names
+    columns = [
+        name for template, signature in SIGNATURE_COLUMNS.items()
+        if template != column_template and _lead_columns(there, template)
+        for name in (*_lead_columns(there, template), signature)
+        if name in there
+    ]
+    if not columns:
+        return table
+    held = pq.read_table(target, columns=["radar_ts", "station_id", *columns])
+    row_of = {
+        key: row for row, key in enumerate(zip(
+            _row_seconds(held).tolist(), held.column("station_id").to_pylist(),
+        ))
+    }
+    rows = pa.array(
+        [row_of.get(key) for key in zip(
+            _row_seconds(table).tolist(), table.column("station_id").to_pylist(),
+        )],
+        type=pa.int64(),
+    )
+    for name in columns:
+        table = _put(table, name, held.column(name).combine_chunks().take(rows))
+    return table
+
+
 def write_back(
     run_dirs: Sequence[Path],
     out_dir: Path,
@@ -1148,6 +1362,7 @@ def write_back(
     station_ids: Sequence[str],
     predictions: Mapping[int, np.ndarray],
     log,
+    model_id: str,
     column_template: str = POST_COLUMN_TEMPLATE,
 ) -> dict:
     """Copy the run, adding ``p_post_<lead>`` from the out-of-fold rows.
@@ -1160,6 +1375,13 @@ def write_back(
     (a station outside ``--points``, a file the loader skipped) gets a
     null, not a guess, and a null in that column is exactly what the
     benchmark's ``np.isfinite`` filter drops.
+
+    ``model_id`` signs the rows: the ``fitted_at_utc`` of the model these
+    are the held-out predictions of, in ``model_wet`` or ``model_onset``.
+    The quality report keeps a stored value only when that is the served
+    model. A row without a value is not signed, and the run's own columns
+    for this target, some other model's, do not survive in the copy. What
+    the other target already wrote into ``out_dir`` does.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -1179,16 +1401,19 @@ def write_back(
 
     (out_dir / "decisions").mkdir(parents=True, exist_ok=True)
     written = {"files": 0, "rows": 0, "matched": 0}
+    signature = SIGNATURE_COLUMNS[column_template]
     for directory in run_dirs:
         for path in decision_parquets(Path(directory)):
             table = pq.read_table(path)
             names = set(table.schema.names)
             if not {"radar_ts", "station_id"} <= names:
                 continue
-            stamps = np.asarray(
-                table.column("radar_ts").combine_chunks()
-                .cast(pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64,
-            ) // 1_000_000
+            target = out_dir / "decisions" / path.name
+            table = _keep_other_target(table, target, column_template)
+            stale = _lead_columns(table.schema.names, column_template)
+            if stale:
+                table = table.drop_columns(stale)
+            stamps = _row_seconds(table)
             codes = np.array(
                 [lookup.get(s, -1) for s in table.column("station_id").to_pylist()],
                 dtype=np.int64,
@@ -1197,15 +1422,17 @@ def write_back(
             index = np.searchsorted(sorted_keys, probe)
             safe = np.clip(index, 0, sorted_keys.size - 1)
             hit = (sorted_keys[safe] == probe) & (codes >= 0)
+            signed = np.zeros(table.num_rows, dtype=bool)
             for lead, values in columns.items():
                 taken = np.where(hit, values[safe], np.nan)
-                name = column_template.format(lead=int(lead))
-                if name in names:
-                    table = table.drop_columns([name])
+                signed |= np.isfinite(taken)
                 table = table.append_column(
-                    name, pa.array(taken, type=pa.float32()),
+                    column_template.format(lead=int(lead)),
+                    pa.array(taken, type=pa.float32()),
                 )
-            target = out_dir / "decisions" / path.name
+            table = _put(table, signature, pa.array(
+                np.where(signed, model_id, ""), type=pa.string(), mask=~signed,
+            ))
             pq.write_table(table, target, compression="zstd")
             written["files"] += 1
             written["rows"] += table.num_rows
@@ -1222,8 +1449,11 @@ def copy_summary(
 
     The benchmark reads that file for its parity check, so the copy has to
     carry the original settings unchanged; the extra block records where
-    ``p_post_<lead>`` came from.
+    ``p_post_<lead>`` came from. A tree holding both targets has two: the
+    ``wet`` one is ``postprocess``, which is the block the reliability curve
+    looks for, and the other moves to ``postprocess_onset``.
     """
+    target = Path(out_dir) / "summary.json"
     for directory in run_dirs:
         path = bench.find_summary(Path(directory))
         if path is None:
@@ -1232,9 +1462,27 @@ def copy_summary(
             payload = json.loads(path.read_text())
         except Exception:  # noqa: BLE001 — an unreadable summary is not fatal
             continue
-        payload["postprocess"] = dict(provenance)
+        try:
+            before = json.loads(target.read_text())
+        except (OSError, ValueError):
+            before = {}
+        blocks: dict[str, dict] = {}
+        for document in (payload, before):
+            for key in ("postprocess", "postprocess_onset"):
+                block = document.get(key)
+                if isinstance(block, dict):
+                    blocks[str(
+                        block.get("column_template") or pp.POST_COLUMN_TEMPLATE
+                    )] = block
+        blocks[str(provenance["column_template"])] = dict(provenance)
+        payload.pop("postprocess_onset", None)
+        wet = blocks.get(pp.POST_COLUMN_TEMPLATE)
+        onset = blocks.get(pp.ONSET_COLUMN_TEMPLATE)
+        payload["postprocess"] = wet or onset
+        if wet and onset:
+            payload["postprocess_onset"] = onset
         write_atomic(
-            Path(out_dir) / "summary.json",
+            target,
             json.dumps(payload, indent=1, default=str) + "\n",
         )
         return
@@ -1635,7 +1883,7 @@ def _random_point_section(report: Mapping[str, Any]) -> list[str]:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Fit the H-P gauge-trained probability post-processor.",
+        description="Fit the H-P probability post-processor.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("--run", type=Path, nargs="+", required=True,
@@ -1643,8 +1891,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="replay run directory (or its decisions/ directory) "
                         "written with --features; repeatable, later "
                         "directories win a (radar_ts, station_id) tie")
-    p.add_argument("--corpus-dir", type=Path, required=True,
-                   help="gauge store root (the directory holding stations/)")
+    p.add_argument("--corpus-dir", type=Path, default=None,
+                   help="gauge store root (the directory holding stations/); "
+                        "required unless --truth radar, which reads no gauge")
     p.add_argument("--points", type=Path, default=None,
                    help="station points file; restricts the fit to its "
                         "stations")
@@ -1785,6 +2034,13 @@ def build_parser() -> argparse.ArgumentParser:
              "per family (" + ", ".join(pp.FAMILY_NAMES) + ").",
     )
     p.add_argument(
+        "--truth", default=TRUTH_GAUGE, choices=list(TRUTH_CHOICES),
+        help="who says what happened. 'gauge': DMI's rain gauges, from "
+             "--corpus-dir. 'radar': rain on the radar at the row's own "
+             "place, by the definition in dmi_nowcast_core.radar_truth, "
+             "built from the rows' observed_mm_h",
+    )
+    p.add_argument(
         "--target", default=TARGET_WET, choices=list(TARGET_CHOICES),
         help="the outcome the model is fitted AND scored on. 'wet' is "
              "Layer B's 'gauge wet within (t, t+L]' — the shipped model. "
@@ -1884,6 +2140,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    truth_name = str(args.truth)
+    by_radar = truth_name == TRUTH_RADAR
+    if by_radar:
+        fixed = [
+            flag for flag, value, default in (
+                ("--onset-tolerance-min", args.onset_tolerance_min,
+                 RADAR_START_TOLERANCE_MIN),
+                ("--dry-min", args.dry_min, RADAR_DRY_MIN),
+                ("--onset-min-mm", args.onset_min_mm, DEFAULT_ONSET_MIN_MM),
+                ("--silent-gauge-share", args.silent_gauge_share, 0.0),
+            ) if value != default
+        ]
+        if fixed:
+            print(
+                f"error: {', '.join(fixed)}: not with --truth radar, whose "
+                "definition is fixed (radar_truth.py)",
+                file=sys.stderr,
+            )
+            return 2
+    elif args.corpus_dir is None:
+        print("error: --corpus-dir is required with --truth gauge", file=sys.stderr)
+        return 2
     if args.onset_tolerance_min < 0:
         print("error: --onset-tolerance-min must not be negative", file=sys.stderr)
         return 2
@@ -1897,6 +2175,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_write_back(run_dirs, Path(args.write_back))
         rows = load_rows(
             run_dirs, leads, design_leads, stations=stations, log=log,
+            # Under the gauge truth these columns also say which rows were
+            # dry; under the radar's only a model could want them.
+            skip_families=[
+                family for family in ("gauge", "neighbour") if by_radar and all(
+                    family in arm.drop_families
+                    for arm in (settings, *(arm for _label, arm in compare))
+                ) and (
+                    baseline_config is None
+                    or baseline_config.design == pp.DESIGN_V1
+                )
+            ],
         )
     except SweepError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1906,7 +2195,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         name for name, values in rows["extra"].items()
         if not np.any(np.isfinite(values))
     ]
-    feature_only = feature_only_columns(design_leads)
+    feature_only = [
+        name for name in feature_only_columns(design_leads)
+        if name in rows["extra"]
+    ]
     if set(feature_only) <= set(missing):
         print(
             "error: not one of the H-P feature columns carries a value — "
@@ -1929,21 +2221,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     # the recoded list (dead gauges gone) could mask a borderline month the
     # grid kept, and label its rain "no onset".
     truth_ids = sorted(rows["stations"])
-    grid, dead_rows, scored = bench.build_gauge_grid(
-        Path(args.corpus_dir), truth_ids,
-        bench.decision_window(rows["t"]),
-        dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
-        min_known_slots=int(args.min_known_slots),
-        silent_share=silent_share, log=log, silent_out=silent_months,
-    )
+    if by_radar:
+        # Read before anything re-codes the stations; nothing does here, for
+        # the radar excludes none.
+        series, series_index = radar_series_of(rows)
+        dead_rows: list[dict] = []
+        scored = original_ids
+        log(
+            f"radar truth: {len(series.station_ids)} place(s), "
+            f"{series.n_frames} frame(s), {series.known.mean():.1%} known, "
+            f"{int(series.starts.sum())} rain start(s)"
+        )
+    else:
+        grid, dead_rows, scored = bench.build_gauge_grid(
+            Path(args.corpus_dir), truth_ids,
+            bench.decision_window(rows["t"]),
+            dry_min=int(args.dry_min), onset_min_mm=float(args.onset_min_mm),
+            min_known_slots=int(args.min_known_slots),
+            silent_share=silent_share, log=log, silent_out=silent_months,
+        )
     # Recorded in the report and in the artefact, and only when the rule
     # is on: with it off both are what they were before it existed.
     silent_block = {} if silent_share <= 0 else {
         "silent_gauge_share": silent_share,
         "silent_gauge_months": silent_months,
     }
-    bench._recode_stations(rows, scored)
-    truth = build_truth(rows, grid, leads)
+    if not by_radar:
+        bench._recode_stations(rows, scored)
+        truth = build_truth(rows, grid, leads)
 
     features = build_features(rows)
     # The station id every row was scored at, for the learned offsets and
@@ -1960,10 +2265,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The onset-relevant subset. The stored column when the replay wrote
     # it, otherwise derived from the gauge grid through the SAME function
     # the writer's definition comes from — never a third opinion.
-    dry = pp.dry_subset(
-        features, grid=grid, t=rows["t"], station=rows["station"],
-    )
-    if target == TARGET_ONSET:
+    if by_radar:
+        dry = series.dry_before(series_index, rows["radar_ts"])
+        truth = build_radar_truth(
+            rows, series, series_index, leads, target=target,
+            restrict=dry if str(args.onset_rows) == ONSET_ROWS_DRY else None,
+        )
+        del series, series_index
+    else:
+        dry = pp.dry_subset(
+            features, grid=grid, t=rows["t"], station=rows["station"],
+        )
+    if target == TARGET_ONSET and not by_radar:
         # The push's event, from the push scorer's own onset list: the same
         # window, pad, onset rule and dead-gauge rule the threshold sweep
         # grades a warning with. The grid above is still needed — it is
@@ -1981,17 +2294,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             restrict=dry if str(args.onset_rows) == ONSET_ROWS_DRY else None,
         )
         del onsets
-    del grid
+    if not by_radar:
+        del grid
     counts = target_counts(truth, int(rows["rows"]))
     for lead, entry in counts.items():
         log(
-            f"target {target} lead {lead}: {entry['positives']} positive(s) "
+            f"target {target} ({truth_name}) lead {lead}: "
+            f"{entry['positives']} positive(s) "
             f"of {entry['rows']} gradable row(s), {entry['excluded']} excluded"
         )
     log(
-        f"onset-relevant (gauge dry for {pp.DRY_BEFORE_MIN} min before the "
-        f"decision): {int(dry.sum())} of {rows['rows']} row(s)"
-        + ("" if pp.DRY_COLUMN in features else f" — derived, no {pp.DRY_COLUMN} column")
+        f"onset-relevant ({truth_name} dry for {pp.DRY_BEFORE_MIN} min before "
+        f"the decision): {int(dry.sum())} of {rows['rows']} row(s)"
+        + (
+            "" if by_radar or pp.DRY_COLUMN in features
+            else f" — derived, no {pp.DRY_COLUMN} column"
+        )
     )
     season = features.get("season")
 
@@ -2031,7 +2349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_resamples=int(args.resamples), seed=int(args.seed), ci=float(args.ci),
         settings=settings, baseline_settings=baseline_config,
         baseline_label=str(args.baseline), log=log,
-        fold_cache=args.fold_cache,
+        fold_cache=args.fold_cache, truth_name=truth_name,
     )
     # The rows the table above scored: whichever baseline it was paired
     # against decides them, and the curve and the ablation are read
@@ -2072,7 +2390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             settings=arm_settings,
             baseline_settings=baseline_config,
             baseline_label=str(args.baseline), log=None,
-            fold_cache=args.fold_cache,
+            fold_cache=args.fold_cache, truth_name=truth_name,
         )
         arms.append({
             "model": label, "fit": arm_settings.to_json(),
@@ -2096,6 +2414,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # served or the rows it scores stop matching the rows it saw.
         protocol=str(args.protocol),
         target=target,
+        truth_block=truth_header() if by_radar else None,
         training={
             "from": window[0].isoformat(),
             "to": window[1].isoformat(),
@@ -2104,7 +2423,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stations": len(scored),
             "months": pp.month_labels(sorted(set(int(m) for m in np.unique(month)))),
             "run_dirs": [str(d) for d in run_dirs],
-            "corpus_dir": str(args.corpus_dir),
+            "corpus_dir": None if by_radar else str(args.corpus_dir),
             "dead_gauges": [row["station_id"] for row in dead_rows],
             **silent_block,
             "settings": settings.to_json(),
@@ -2140,12 +2459,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {"silent_gauge_share": silent_share} if silent_share > 0 else {}
             ),
             "dry_min": int(args.dry_min),
-            "onset_min_mm": float(args.onset_min_mm),
+            "onset_min_mm": None if by_radar else float(args.onset_min_mm),
+            "truth": truth_name,
             "resamples": int(args.resamples),
             "ci": float(args.ci),
             "seed": int(args.seed),
             "run_dirs": [str(d) for d in run_dirs],
-            "corpus_dir": str(args.corpus_dir),
+            "corpus_dir": None if by_radar else str(args.corpus_dir),
             "points_file": None if args.points is None else str(args.points),
             "baseline_column": (
                 "p_rain_<lead>" if baseline_config is None
@@ -2187,6 +2507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "target_counts": counts,
         "dry_rows": int(dry.sum()),
         "dry_source": (
+            "the radar at the place" if by_radar else
             "column" if pp.DRY_COLUMN in features else "derived from the gauge store"
         ),
         "dead_gauges": dead_rows,
@@ -2226,6 +2547,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 station_ids=original_ids,
                 predictions=evaluation["out_of_fold"],
                 log=log,
+                model_id=model.fitted_at_utc,
                 column_template=column_template,
             )
         except SweepError as exc:
@@ -2262,6 +2584,7 @@ def _headline(report: Mapping[str, Any]) -> dict:
     out: dict[str, Any] = {
         "protocol": report["settings"].get("protocol", PROTOCOL_AT_GAUGE),
         "target": report["settings"].get("target", TARGET_WET),
+        "truth": report["settings"].get("truth", TRUTH_GAUGE),
         "arm": report["settings"].get("arm"),
         "folds": (report["settings"].get("folds") or {}).get("kind"),
         "rows": report["rows"],

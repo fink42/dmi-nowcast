@@ -26,6 +26,7 @@ never a connection.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -42,6 +43,7 @@ from dmi_nowcast_sidecar.postprocess_fit import (
     describe_served_model,
     refit_skip_reason,
 )
+from tests import test_postprocess_v2 as tv2
 
 INSTALLED = json.dumps({
     "schema_version": pp.SCHEMA_VERSION,
@@ -395,13 +397,17 @@ INSTALLER = (
     Path(__file__).resolve().parents[1] / "deploy" / "install_artifact.sh"
 )
 
-#: The same header as ``INSTALLED``, with the per-lead models the installer
-#: insists on: it validates the whole document, where the nightly guard
-#: reads only what the document claims to be.
-INSTALLED_FULL = json.dumps({
-    **json.loads(INSTALLED),
-    "models": {"20": {}, "30": {}, "45": {}, "60": {}},
-}, indent=1) + "\n"
+
+
+def _installed_full() -> str:
+    """A document like ``INSTALLED`` that the service can really score with:
+    the installer runs the service's own load check, where the nightly
+    guard reads only what the document claims to be."""
+    model, _rows = tv2._fitted(design=pp.DESIGN_V2)
+    return dataclasses.replace(
+        tv2._as_trees(model), protocol=pp.PROTOCOL_RANDOM_POINT,
+    ).dumps()
+
 
 #: ssh and scp that fail loudly, so a --dry-run that tried to connect would
 #: be a failing test rather than a slow one.
@@ -431,7 +437,7 @@ class TestTheInstaller:
         self, tmp_path: Path,
     ) -> None:
         artefact = tmp_path / "postprocess.json"
-        artefact.write_text(INSTALLED_FULL)
+        artefact.write_text(_installed_full())
         proc = _installer(
             tmp_path, "--stack", "private", "--dry-run", str(artefact),
         )
@@ -456,7 +462,7 @@ class TestTheInstaller:
         self, tmp_path: Path,
     ) -> None:
         artefact = tmp_path / "postprocess.json"
-        artefact.write_text(INSTALLED_FULL)
+        artefact.write_text(_installed_full())
         proc = _installer(
             tmp_path, "--stack", "public", "--dry-run", str(artefact),
         )
@@ -493,10 +499,26 @@ class TestTheInstaller:
         table.write_text(json.dumps({
             "schema_version": 1,
             "fitted_at_utc": "2026-09-22T03:40:00+00:00",
-            "objective": {"probability_column": "p_rain_{lead}"},
-            "window": {},
+            "objective": {
+                "metric": "f1", "min_useful_lead_min": 5, "plateau_frac": 0.95,
+                "min_warnings": 30, "rearm_after_min": 60,
+                "persistence_obs": 1, "tolerance_min": 10, "dry_min": 60,
+                "probability_column": "p_rain_{lead}",
+            },
+            "window": {
+                "from": "2026-07-01T00:00:00+00:00",
+                "to": "2026-09-01T00:00:00+00:00",
+                "days": 62, "stations": 97, "rows": 1841203,
+            },
             "fallback_threshold_pct": 40,
-            "leads": {"20": {"threshold_pct": 50, "guard": "first_fit"}},
+            "leads": {"20": {
+                "threshold_pct": 50, "guard": "first_fit",
+                "insufficient": False, "f1": 0.4, "precision": 0.4,
+                "recall": 0.4, "far": 0.6, "csi": 0.2, "warnings": 200,
+                "hits": 80, "false_alarms": 120, "misses": 120, "late": 0,
+                "plateau": None, "radar_plateau": None,
+                "agrees_with_radar": None,
+            }},
         }))
         proc = _installer(
             tmp_path, "--stack", "private", "--dry-run", str(table),

@@ -12,11 +12,14 @@
 	 * few dozen events and should not look as solid as the radar's tens of
 	 * thousands.
 	 *
+	 * In a radar report the radar is the only truth, so there is one series, no
+	 * score in the caption, and a table of three columns.
+	 *
 	 * Every panel carries the same numbers as a table, one `<details>` away,
 	 * which is both the accessible alternative to the picture and the only
 	 * honest way to show `n`.
 	 */
-	import { locale, t } from '$lib/i18n';
+	import { forTruth, locale, t, type Truth } from '$lib/i18n';
 	import {
 		curveAt,
 		curvePoints,
@@ -32,7 +35,11 @@
 	import { countText, decimalText } from '$lib/quality/sentences';
 	import type { QualityReliability } from '$lib/quality/schema';
 
-	let { reliability }: { reliability: QualityReliability } = $props();
+	let { reliability, truth }: { reliability: QualityReliability; truth: Truth } = $props();
+
+	const c = $derived(forTruth(t(), truth));
+	/** A radar report has one series and one judge, and no second to tell apart. */
+	const radarOnly = $derived(truth === 'radar');
 
 	const panels = $derived(
 		leadsOf(reliability).map((lead) => {
@@ -54,49 +61,51 @@
 	const diamond = (x: number, y: number, r: number): string =>
 		`M${x},${y - r} L${x + r},${y} L${x},${y + r} L${x - r},${y} Z`;
 
-	const pct = (value: number): string => t().quality.percent(Math.round(value * 100));
+	const pct = (value: number): string => c.quality.percent(Math.round(value * 100));
 	const binLabel = (lo: number, hi: number): string =>
-		`${Math.round(lo * 100)}–${t().quality.percent(Math.round(hi * 100))}`;
+		`${Math.round(lo * 100)}–${c.quality.percent(Math.round(hi * 100))}`;
 	const freq = (value: number | null): string =>
-		value === null ? t().quality.reliability.empty : pct(value);
+		value === null ? c.quality.reliability.empty : pct(value);
 	const count = (value: number): string => countText(value, locale());
 </script>
 
-<p class="intro">{t().quality.reliability.intro}</p>
+<p class="intro">{c.quality.reliability.intro}</p>
 
 <p class="legend">
 	<span class="key">
 		<svg viewBox="0 0 12 12" aria-hidden="true" class="swatch"
 			><circle cx="6" cy="6" r="4" class="radar" /></svg
 		>
-		{t().quality.reliability.radar}
+		{c.quality.reliability.radar}
 	</span>
-	<span class="key">
-		<svg viewBox="0 0 12 12" aria-hidden="true" class="swatch"
-			><path d={diamond(6, 6, 4.6)} class="gauge" /></svg
-		>
-		{t().quality.reliability.gauge}
-	</span>
+	{#if !radarOnly}
+		<span class="key">
+			<svg viewBox="0 0 12 12" aria-hidden="true" class="swatch"
+				><path d={diamond(6, 6, 4.6)} class="gauge" /></svg
+			>
+			{c.quality.reliability.gauge}
+		</span>
+	{/if}
 	<span class="key">
 		<svg viewBox="0 0 12 12" aria-hidden="true" class="swatch"
 			><line x1="1" y1="11" x2="11" y2="1" class="diagonal" /></svg
 		>
-		{t().quality.reliability.perfect}
+		{c.quality.reliability.perfect}
 	</span>
-	<span class="note">{t().quality.reliability.markerNote}</span>
+	<span class="note">{c.quality.reliability.markerNote}</span>
 </p>
 
 <div class="panels">
 	{#each panels as panel (panel.lead)}
 		<figure>
 			<figcaption>
-				<strong>{t().quality.reliability.panel(panel.lead)}</strong>
+				<strong>{c.quality.reliability.panel(panel.lead)}</strong>
 				<span class="scores">
-					{#if panel.radar}
-						<span>{t().quality.reliability.brierRadar(decimalText(panel.radar.brier, locale(), 3))}</span>
+					{#if panel.radar && !radarOnly}
+						<span>{c.quality.reliability.brierRadar(decimalText(panel.radar.brier, locale(), 3))}</span>
 					{/if}
 					{#if panel.gauge}
-						<span>{t().quality.reliability.brierGauge(decimalText(panel.gauge.brier, locale(), 3))}</span>
+						<span>{c.quality.reliability.brierGauge(decimalText(panel.gauge.brier, locale(), 3))}</span>
 					{/if}
 				</span>
 			</figcaption>
@@ -104,7 +113,7 @@
 			<svg
 				viewBox={`0 0 ${PLOT.width} ${PLOT.height}`}
 				role="img"
-				aria-label={t().quality.reliability.tableCaption(panel.lead)}
+				aria-label={c.quality.reliability.tableCaption(panel.lead)}
 			>
 				<!-- Frame and the perfect-calibration diagonal. -->
 				<rect
@@ -154,7 +163,7 @@
 				{/each}
 
 				<text x={plotX(0.5)} y={PLOT.height - 3} class="axis" text-anchor="middle"
-					>{t().quality.reliability.axisX}</text
+					>{c.quality.reliability.axisX}</text
 				>
 				<text
 					x={-plotY(0.5)}
@@ -162,32 +171,36 @@
 					class="axis"
 					text-anchor="middle"
 					transform="rotate(-90)"
-					transform-origin="0 0">{t().quality.reliability.axisY}</text
+					transform-origin="0 0">{c.quality.reliability.axisY}</text
 				>
 			</svg>
 
 			<details>
-				<summary>{t().quality.reliability.tableToggle}</summary>
+				<summary>{c.quality.reliability.tableToggle}</summary>
 				<div class="scroll">
 					<table>
-						<caption>{t().quality.reliability.tableCaption(panel.lead)}</caption>
+						<caption>{c.quality.reliability.tableCaption(panel.lead)}</caption>
 						<thead>
 							<tr>
-								<th scope="col">{t().quality.reliability.colBin}</th>
-								<th scope="col">{t().quality.reliability.colRadar}</th>
-								<th scope="col">{t().quality.reliability.colRadarN}</th>
-								<th scope="col">{t().quality.reliability.colGauge}</th>
-								<th scope="col">{t().quality.reliability.colGaugeN}</th>
+								<th scope="col">{c.quality.reliability.colBin}</th>
+								<th scope="col">{c.quality.reliability.colRadar}</th>
+								<th scope="col">{c.quality.reliability.colRadarN}</th>
+								{#if !radarOnly}
+									<th scope="col">{c.quality.reliability.colGauge}</th>
+									<th scope="col">{c.quality.reliability.colGaugeN}</th>
+								{/if}
 							</tr>
 						</thead>
 						<tbody>
 							{#each panel.rows as row (row.lo)}
 								<tr>
 									<th scope="row">{binLabel(row.lo, row.hi)}</th>
-									<td>{row.radar ? freq(row.radar.observed_freq) : t().quality.reliability.empty}</td>
-									<td>{row.radar ? count(row.radar.n) : t().quality.reliability.empty}</td>
-									<td>{row.gauge ? freq(row.gauge.observed_freq) : t().quality.reliability.empty}</td>
-									<td>{row.gauge ? count(row.gauge.n) : t().quality.reliability.empty}</td>
+									<td>{row.radar ? freq(row.radar.observed_freq) : c.quality.reliability.empty}</td>
+									<td>{row.radar ? count(row.radar.n) : c.quality.reliability.empty}</td>
+									{#if !radarOnly}
+										<td>{row.gauge ? freq(row.gauge.observed_freq) : c.quality.reliability.empty}</td>
+										<td>{row.gauge ? count(row.gauge.n) : c.quality.reliability.empty}</td>
+									{/if}
 								</tr>
 							{/each}
 						</tbody>

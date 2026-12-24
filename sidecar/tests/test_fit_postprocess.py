@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1090,3 +1091,233 @@ def test_both_truth_passes_judge_the_same_stations(
     _run(corpus, tmp_path / "out", "--target", "onset")
     assert len(seen) == 2 and seen[0] == seen[1]
     assert STATION_B in seen[1]
+
+
+# ---------------------------------------------------------------------------
+# --truth radar
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def no_gauge_run(corpus: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The same run with every gauge column gone, and no gauge store."""
+    import pyarrow.parquet as pq
+
+    root = tmp_path_factory.mktemp("radar-run")
+    (root / "decisions").mkdir()
+    for path in sorted((corpus / "replay" / "decisions").glob("*.parquet")):
+        table = pq.read_table(path)
+        gone = [n for n in table.schema.names if n.startswith(("g_", "ng_"))]
+        assert gone
+        pq.write_table(table.drop_columns(gone), root / "decisions" / path.name)
+    (root / "summary.json").write_text(
+        (corpus / "replay" / "summary.json").read_text(),
+    )
+    return root
+
+
+def _radar_run(run: Path, out: Path, *extra: str) -> dict:
+    assert fit.main([
+        "--run", str(run), "--out-dir", str(out), "--truth", "radar",
+        "--leads", "10,20,30", "--resamples", "0", "--design", "v2",
+        "--drop-families", "gauge,neighbour", *extra,
+    ]) == 0
+    return json.loads((out / "postprocess_report.json").read_text())
+
+
+def _expected_radar_counts(lead: int, target: str) -> tuple[int, int]:
+    """``(positives, gradable rows)`` read off the fixture by hand.
+
+    At a station it rains from its first wet slot to the last frame.
+    """
+    positives = rows = 0
+    frames = range(FIRST_FRAME_MIN, LAST_FRAME_MIN + 1, 10)
+    reach = lead + (10 if target == "onset" else 0)
+    for day in _days():
+        for station in STATIONS:
+            start = _first_wet_slot_min(day, station)
+            for t in frames:
+                window = range(t + 10, t + reach + 1, 10)
+                if target == "onset":
+                    hit = start in window
+                    whole = (
+                        t + 10 - 60 >= FIRST_FRAME_MIN
+                        and window[-1] <= LAST_FRAME_MIN
+                    )
+                else:
+                    hit = any(start <= w <= LAST_FRAME_MIN for w in window)
+                    whole = window[-1] <= LAST_FRAME_MIN
+                positives += hit
+                rows += hit or whole
+    return positives, rows
+
+
+@pytest.mark.parametrize("target", ["wet", "onset"])
+def test_a_radar_fit_end_to_end(
+    no_gauge_run: Path, tmp_path: Path, target: str,
+) -> None:
+    from dmi_nowcast_core.radar_truth import truth_header
+    from dmi_nowcast_sidecar.push.postprocess import document_problem
+
+    back = tmp_path / "back"
+    report = _radar_run(
+        no_gauge_run, tmp_path / "out", "--target", target,
+        "--write-back", str(back),
+    )
+    for lead in (10, 20, 30):
+        counts = report["target_counts"][str(lead)]
+        assert (counts["positives"], counts["rows"]) == (
+            _expected_radar_counts(lead, target)
+        ), lead
+        if lead in LEADS:                # the fixture serves no p_rain_10
+            block = report["evaluation"]["leads"][str(lead)]["all"]
+            assert block["postprocess"]["bss"] > block["baseline"]["bss"]
+    assert report["stations"] == len(STATIONS) and report["dead_gauges"] == []
+    # Dry for the hour up to and including the frame.
+    assert report["dry_rows"] == sum(
+        _first_wet_slot_min(day, station) > t
+        for day in _days() for station in STATIONS
+        for t in range(FIRST_FRAME_MIN + 50, LAST_FRAME_MIN + 1, 10)
+    )
+
+    text = (tmp_path / "out" / "postprocess.json").read_text()
+    assert document_problem(text, target) is None
+    document = json.loads(text)
+    assert document["truth"] == truth_header()
+    assert document["target"] == target
+    assert document["leads"] == [10, 20, 30]
+    assert document["design"]["drop_families"] == ["gauge", "neighbour"]
+    assert document["training"]["corpus_dir"] is None
+    assert not any(
+        name.startswith(("g_", "ng_", "log1p_g_", "log1p_ng_"))
+        for name in document["features"]["names"]
+    )
+
+    words = (tmp_path / "out" / "postprocess_report.md").read_text()
+    assert words.startswith("# Radar-trained")
+    assert f"**Target `{target}`, by the radar**" in words
+    for wrong in ("gauge onset", "whose gauge", "dead gauges", "| corpus |"):
+        assert wrong not in words, wrong
+    column = "p_onset_10" if target == "onset" else "p_post_10"
+    import pyarrow.parquet as pq
+
+    names = pq.read_schema(sorted((back / "decisions").glob("*.parquet"))[0]).names
+    assert column in names
+
+
+def test_both_targets_in_one_tree_keep_their_values_and_signatures(
+    no_gauge_run: Path, tmp_path: Path,
+) -> None:
+    """What the quality report needs: held-out values, each signed by the
+    model that will be served, and still there after the second fit."""
+    import pyarrow.parquet as pq
+
+    from dmi_nowcast_sidecar.served_models import (
+        MODEL_ONSET_COLUMN, MODEL_WET_COLUMN, drop_other_models,
+    )
+
+    tree = tmp_path / "both"
+    first = sorted((no_gauge_run / "decisions").glob("*.parquet"))[0].name
+    ids, held = {}, {}
+    for target, column in (("wet", "p_post_20"), ("onset", "p_onset_20")):
+        out = tmp_path / target
+        assert fit.main([
+            "--run", str(no_gauge_run), "--out-dir", str(out),
+            "--truth", "radar", "--target", target, "--leads", "20",
+            "--resamples", "0", "--drop-families", "gauge,neighbour",
+            "--write-back", str(tree),
+            "--fold-cache", str(tmp_path / "folds"),
+        ]) == 0
+        # A second apart in real life; here they must differ to be told apart.
+        ids[target] = json.loads((out / "postprocess.json").read_text())["fitted_at_utc"]
+        held[column] = pq.read_table(tree / "decisions" / first).column(
+            column).to_pylist()
+        assert sum(v == v for v in held[column]) > 0
+        time.sleep(1.1)
+    assert ids["wet"] != ids["onset"]
+    assert len(list((tmp_path / "folds").iterdir())) == 2
+
+    table = pq.read_table(tree / "decisions" / first)
+    assert len(table.schema.names) == len(set(table.schema.names))
+    source = pq.read_table(no_gauge_run / "decisions" / first)
+    assert table.num_rows == source.num_rows
+    for target, column, signature in (
+        ("wet", "p_post_20", MODEL_WET_COLUMN),
+        ("onset", "p_onset_20", MODEL_ONSET_COLUMN),
+    ):
+        assert set(table.column(signature).to_pylist()) == {ids[target]}
+        own = drop_other_models(table, [column], signature, ids[target], "radar")
+        assert own.column(column).to_pylist() == held[column]
+        other = drop_other_models(table, [column], signature, "2020-01-01", "radar")
+        assert other.column(column).null_count == table.num_rows
+
+    summary = json.loads((tree / "summary.json").read_text())
+    assert summary["postprocess"]["fitted_at_utc"] == ids["wet"]
+    assert summary["postprocess"]["column_template"] == "p_post_{lead}"
+    assert summary["postprocess_onset"]["fitted_at_utc"] == ids["onset"]
+
+
+def test_the_write_back_replaces_what_another_model_stored(tmp_path: Path) -> None:
+    """Live rows carry their own probabilities; the copy may not pass them
+    off as the new model's, nor sign a row it has no value for."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    run, out = tmp_path / "run", tmp_path / "out"
+    run.mkdir()
+    at = [datetime(2026, 10, 1, h, tzinfo=timezone.utc) for h in (6, 7, 8)]
+    pq.write_table(pa.table({
+        "radar_ts": pa.array(at, pa.timestamp("us", tz="UTC")),
+        "station_id": ["a", "a", "b"],
+        "p_post_10": [0.9, 0.9, 0.9], "p_post_20": [0.8, 0.8, 0.8],
+        "p_onset_20": [0.7, 0.7, 0.7],
+        "model_wet": ["old", "old", "old"], "model_onset": ["o", "o", "o"],
+    }), run / "x.parquet")
+    fit.write_back(
+        [run], out, log=None, model_id="new",
+        radar_ts=numpy.array([int(at[0].timestamp()), int(at[1].timestamp())]),
+        station_codes=numpy.array([0, 0]), station_ids=["a"],
+        predictions={20: numpy.array([0.25, numpy.nan])},
+    )
+    rows = pq.read_table(out / "decisions" / "x.parquet").to_pylist()
+    assert "p_post_10" not in rows[0]
+    assert rows[0]["p_post_20"] == 0.25 and rows[0]["model_wet"] == "new"
+    assert [r["model_wet"] for r in rows[1:]] == [None, None]
+    assert all(r["p_post_20"] != r["p_post_20"] for r in rows[1:])
+    # The other target is not this fit's business.
+    assert [(r["p_onset_20"], r["model_onset"]) for r in rows] == [(0.7, "o")] * 3
+
+
+def test_radar_dry_rows_only(no_gauge_run: Path, tmp_path: Path) -> None:
+    report = _radar_run(
+        no_gauge_run, tmp_path / "out", "--target", "onset",
+        "--onset-rows", "dry",
+    )
+    block = report["evaluation"]["leads"]["20"]
+    assert block["all"]["n"] == block[pp.DRY]["n"]
+
+
+def test_gauge_columns_are_kept_when_an_arm_wants_them(
+    corpus: Path, tmp_path: Path,
+) -> None:
+    report = _radar_run(
+        corpus / "replay", tmp_path / "out", "--compare", "logistic",
+    )
+    assert [arm["model"] for arm in report["arms"]] == ["logistic"]
+
+
+def test_the_two_truths_do_not_mix_their_options(
+    corpus: Path, tmp_path: Path, capsys: pytest.CaptureFixture,
+) -> None:
+    base = ["--run", str(corpus / "replay"), "--out-dir", str(tmp_path / "x")]
+    assert fit.main(base) == 2
+    assert "--corpus-dir is required" in capsys.readouterr().err
+    assert fit.main([*base, "--truth", "radar", "--dry-min", "30"]) == 2
+    assert "--dry-min: not with --truth radar" in capsys.readouterr().err
+    assert not (tmp_path / "x").exists()
+
+
+def test_the_gauge_artefact_has_no_truth_block(fitted) -> None:
+    report, out, _back, _corpus = fitted
+    assert "truth" not in json.loads((out / "postprocess.json").read_text())
+    assert report["settings"]["truth"] == "gauge"

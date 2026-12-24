@@ -1233,6 +1233,26 @@ def _spy_on_evaluate(monkeypatch: pytest.MonkeyPatch) -> list:
     return seen
 
 
+async def test_service_reads_the_observation_at_the_place_itself(
+    service: PushService,
+    seeded_engine: CycleEngine,
+    products: NationalProducts,
+    geo: CompositeGeo,
+    monkeypatch: pytest.MonkeyPatch,
+    sends: list[dict],
+) -> None:
+    """"Is it raining there" is the 1 km disc on the native field around the
+    subscriber, whatever the product grid says."""
+    seen = _spy_on_evaluate(monkeypatch)
+    native = np.full(geo.composite.reflectivity_dbz.shape, 2.5, np.float32)
+    seeded_engine._national_latest = NationalSnapshot(
+        products, RADAR_TS, _grid(0.0), {0: _grid(0.0)},
+        RADAR_TS + timedelta(minutes=14), rain_mm_h=native, pixel_km=0.5,
+    )
+    await service.after_cycle(CycleResult(state=_state_with(RADAR_TS)))
+    assert seen and all(o.observed_mm_h == 2.5 for o in seen)
+
+
 async def test_service_passes_the_lead_zero_forecast_to_the_engine(
     service: PushService,
     seeded_engine: CycleEngine,

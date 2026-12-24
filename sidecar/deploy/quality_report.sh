@@ -97,6 +97,9 @@
 #                             (default 1: re-decide)
 #   QUALITY_SERVED_LEAD       the scoreboard's horizon, matching
 #                             station_eval.rules.lead_min (default 30)
+#   QUALITY_ONSET_MODEL       the rain-start model the push rule reads
+#                             (default: /var/lib/dmi-nowcast/postprocess_push.json,
+#                             the default of push.onset_model_path)
 #   QUALITY_SERVED_FALLBACK   the percent used when there is no usable
 #                             threshold table, matching
 #                             station_eval.rules.threshold_pct (default 40)
@@ -153,6 +156,7 @@ sweep_json=${QUALITY_SWEEP_JSON:-$corpus_dir/thresholds/sweep.json}
 
 fit_postprocess=${QUALITY_FIT_POSTPROCESS:-0}
 postprocess_out=${QUALITY_POSTPROCESS_OUT:-/var/lib/dmi-nowcast/postprocess.json}
+onset_model=${QUALITY_ONSET_MODEL:-/var/lib/dmi-nowcast/postprocess_push.json}
 fit_l2=${QUALITY_FIT_L2:-1.0}
 fit_design_leads=${QUALITY_FIT_DESIGN_LEADS:-10,20,30,45,60}
 fit_probability=${QUALITY_FIT_PROBABILITY:-postprocess}
@@ -316,6 +320,7 @@ config_json=$(run_in_repo python - \
     "$post_on" "$postprocess_out" "$fit_l2" "$fit_design_leads" \
     "$fit_probability" "$gauge_reliability" "$gauge_out_of_fold" \
     "$served_rule" "$served_lead" "$served_fallback" \
+    "$onset_model" \
     "$persistence_obs" "$rearm_after_min" ${inputs[@]+"${inputs[@]}"} <<'CFG' | tr -d '\r' | tail -n 1
 import json
 import sys
@@ -328,6 +333,7 @@ from dmi_nowcast_sidecar.threshold_sweep import parse_thresholds
  decisions_dirs, post_on, postprocess_out, l2, design_leads,
  probability, gauge_reliability, gauge_out_of_fold,
  served_rule, served_lead, served_fallback,
+ onset_model,
  persistence_obs, rearm_after_min, *pairs) = sys.argv[1:]
 
 inputs = {"corpus_dir": corpus_dir, "live_days": int(live_days)}
@@ -361,6 +367,12 @@ if served_rule == "1":
             "probability_source": probability,
             "postprocess_model": (
                 postprocess_out if probability == "postprocess" else None
+            ),
+            # The model behind the rain-start half of the rule, and one of
+            # the two the limits file names: without it limits fitted on
+            # the radar belong to nobody and the build stops.
+            "onset_model": (
+                onset_model if probability == "postprocess" else None
             ),
             "design_leads": design_list,
             "fallback_threshold_pct": int(served_fallback),

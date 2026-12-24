@@ -28,6 +28,8 @@ Every piece of this is the same call the nightly threshold fit and
 * the dedup of ``threshold_sweep.load_decisions`` — one row per
   ``(radar_ts, station_id)``, the later directory winning — applied here
   to numpy columns rather than to a dict per row;
+* a stored value another model wrote is dropped first
+  (:func:`~dmi_nowcast_sidecar.served_models.drop_other_models`);
 * :class:`~dmi_nowcast_sidecar.postprocess_fit.ProbabilityFiller` fills
   ``p_post_<lead>`` (and ``p_onset_<lead>``) ONLY on rows that store none
   and carry every column the model's design reads; a row that lacks one
@@ -94,12 +96,18 @@ from dmi_nowcast_core.push_thresholds import (
     load_thresholds,
     onset_rule,
 )
-from dmi_nowcast_core.quality_report import SCORED_RE_DECIDED
+from dmi_nowcast_core.quality_report import SCORED_RE_DECIDED, TRUTH_GAUGE
 from dmi_nowcast_core.warning_score import (
     DEFAULT_COVERAGE_GAP_MIN,
     DEFAULT_LEAD_MIN,
     DEFAULT_PRODUCT_LEADS_MIN,
     p_rain_column,
+)
+
+from .served_models import (
+    MODEL_ONSET_COLUMN,
+    MODEL_WET_COLUMN,
+    drop_other_models,
 )
 
 #: What ``subscriber_rule.probability`` says, mirroring
@@ -175,6 +183,10 @@ class ServedRuleOptions:
     #: ``station_eval.rules.threshold_pct``, i.e. what the live job would
     #: itself fall back to.
     fallback_threshold_pct: int = 40
+    #: What the served models were fitted against, from their own header
+    #: (``served_models``). Decides whether a stored probability that names
+    #: no model may stand; see ``served_models.drop_other_models``.
+    truth: str = TRUTH_GAUGE
 
 
 def post_column(lead: int) -> str:
@@ -546,8 +558,9 @@ class ServedRuleDecider:
         wanted = ["radar_ts", "generated_at", "station_id", *_TRACK_COLUMNS, curve]
         if post:
             wanted.append(self.column)
+            wanted.append(MODEL_WET_COLUMN)
         if onset:
-            wanted.append(self.onset_column)
+            wanted += [self.onset_column, MODEL_ONSET_COLUMN]
         fillers = [
             (f, name) for f, name in (
                 (filler, self.column), (onset_filler, self.onset_column),
@@ -591,6 +604,18 @@ class ServedRuleDecider:
                     continue
                 index = np.flatnonzero(hit)
                 table = table.take(pa.array(index))
+                # Another model's number is not this rule's: gone before
+                # anything asks whether the row carries one.
+                for f, name, id_column in (
+                    (filler, self.column, MODEL_WET_COLUMN),
+                    (onset_filler, self.onset_column, MODEL_ONSET_COLUMN),
+                ):
+                    if f is not None and f.model is not None:
+                        table = drop_other_models(
+                            table, [name], id_column,
+                            str(f.model.fitted_at_utc) or None,
+                            self.options.truth,
+                        )
                 # The feature columns, for the rows the model may have to
                 # speak for — only from a file that has every one of them.
                 extra: list[str] = []

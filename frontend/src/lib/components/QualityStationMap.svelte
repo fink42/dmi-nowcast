@@ -19,13 +19,14 @@
 	 * a set of constants — and say, in one line, that a station under the
 	 * national rate is under average and not therefore broken.
 	 */
-	import { locale, t } from '$lib/i18n';
+	import { forTruth, locale, t, type Truth } from '$lib/i18n';
 	import {
 		DENMARK_PATH,
 		MAP_HEIGHT,
 		MAP_WIDTH,
 		plotStations,
 		podBandEdges,
+		stationBrier,
 		type PlottedStation
 	} from '$lib/quality/stations';
 	import { countText, decimalText, fractionText } from '$lib/quality/sentences';
@@ -33,12 +34,17 @@
 
 	let {
 		stations,
-		reference
+		reference,
+		truth
 	}: {
 		stations: StationCollection;
 		/** The national POD as a 0–1 fraction; null when it has not been measured. */
 		reference: number | null;
+		/** What the warnings were held against; picks the wording. */
+		truth: Truth;
 	} = $props();
+
+	const c = $derived(forTruth(t(), truth));
 
 	const plotted = $derived(plotStations(stations.features, reference));
 	const edges = $derived(podBandEdges(reference));
@@ -46,12 +52,12 @@
 	/** An edge as a bare percent — the low end of a range, whose unit sits on the high end. */
 	const bare = (edge: number): string => countText(edge * 100, locale());
 	/** An edge as a percent carrying its unit, spaced the way the locale spaces it. */
-	const withUnit = (edge: number): string => fractionText(t(), edge);
+	const withUnit = (edge: number): string => fractionText(c, edge);
 
 	const legendTitle = $derived(
 		reference === null
-			? t().quality.stations.legendTitleAbsolute
-			: t().quality.stations.legendTitle(fractionText(t(), reference))
+			? c.quality.stations.legendTitleAbsolute
+			: c.quality.stations.legendTitle(fractionText(c, reference))
 	);
 
 	/** The line of numbers a station carries, in the tooltip and in the list. */
@@ -59,20 +65,21 @@
 		const { properties } = station.feature;
 		const parts: string[] = [];
 		if (properties.warn_pod !== null) {
-			parts.push(t().quality.stations.stationPod(fractionText(t(), properties.warn_pod)));
+			parts.push(c.quality.stations.stationPod(fractionText(c, properties.warn_pod)));
 		}
 		if (properties.warn_far !== null) {
-			parts.push(t().quality.stations.stationFar(fractionText(t(), properties.warn_far)));
+			parts.push(c.quality.stations.stationFar(fractionText(c, properties.warn_far)));
 		}
 		if (properties.warn_pod === null) {
+			const brier = stationBrier(properties);
 			parts.push(
-				properties.brier_gauge === null
-					? t().quality.stations.stationNoScore
-					: t().quality.stations.stationBrier(decimalText(properties.brier_gauge, locale(), 3))
+				brier === null
+					? c.quality.stations.stationNoScore
+					: c.quality.stations.stationBrier(decimalText(brier, locale(), 3))
 			);
 		}
 		parts.push(
-			t().quality.stations.stationEvents(
+			c.quality.stations.stationEvents(
 				countText(properties.n_events, locale()),
 				countText(properties.warnings, locale())
 			)
@@ -81,18 +88,18 @@
 	}
 
 	const label = (station: PlottedStation): string =>
-		t().quality.stations.stationLabel(
+		c.quality.stations.stationLabel(
 			station.feature.properties.name,
 			station.feature.properties.kind
 		);
 </script>
 
-<p class="intro">{t().quality.stations.intro}</p>
+<p class="intro">{c.quality.stations.intro}</p>
 
 <svg
 	viewBox={`0 0 ${MAP_WIDTH} ${MAP_HEIGHT}`}
 	role="img"
-	aria-label={t().quality.stations.mapLabel}
+	aria-label={c.quality.stations.mapLabel}
 >
 	<path d={DENMARK_PATH} class="land" />
 	{#each plotted as station (station.feature.properties.station_id)}
@@ -108,40 +115,40 @@
 	{/each}
 </svg>
 
-<p class="hint">{t().quality.stations.hint}</p>
+<p class="hint">{c.quality.stations.hint}</p>
 
 <p class="legend-title">{legendTitle}</p>
 {#if reference !== null}
-	<p class="legend-note">{t().quality.stations.legendNote}</p>
+	<p class="legend-note">{c.quality.stations.legendNote}</p>
 {/if}
 
 <ul class="legend">
 	<li>
-		<span class="dot poor" aria-hidden="true"></span>{t().quality.stations.legendPoor(
+		<span class="dot poor" aria-hidden="true"></span>{c.quality.stations.legendPoor(
 			withUnit(edges[0])
 		)}
 	</li>
 	<li>
-		<span class="dot fair" aria-hidden="true"></span>{t().quality.stations.legendFair(
+		<span class="dot fair" aria-hidden="true"></span>{c.quality.stations.legendFair(
 			bare(edges[0]),
 			withUnit(edges[1])
 		)}
 	</li>
 	<li>
-		<span class="dot good" aria-hidden="true"></span>{t().quality.stations.legendGood(
+		<span class="dot good" aria-hidden="true"></span>{c.quality.stations.legendGood(
 			bare(edges[1]),
 			withUnit(edges[2])
 		)}
 	</li>
 	<li>
-		<span class="dot best" aria-hidden="true"></span>{t().quality.stations.legendBest(
+		<span class="dot best" aria-hidden="true"></span>{c.quality.stations.legendBest(
 			withUnit(edges[2])
 		)}
 	</li>
 	<li>
-		<span class="dot unknown" aria-hidden="true"></span>{t().quality.stations.legendUnknown}
+		<span class="dot unknown" aria-hidden="true"></span>{c.quality.stations.legendUnknown}
 	</li>
-	<li class="wide">{t().quality.stations.legendBrier}</li>
+	<li class="wide">{c.quality.stations.legendBrier}</li>
 </ul>
 
 <ul class="stations">

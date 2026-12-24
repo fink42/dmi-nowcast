@@ -55,6 +55,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 from dmi_nowcast_core.postprocess import TARGET_ONSET
+from dmi_nowcast_core.push_thresholds import LoadedModels
 
 from ..config import Config
 from ..national_sample import sample_point
@@ -66,7 +67,7 @@ from .paths import (
 )
 from .postprocess import PostprocessTable
 from .store import NewSubscription, PushStore, sub_id
-from .thresholds import ThresholdTable
+from .thresholds import ThresholdTable, models_of
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .service import PushService
@@ -328,6 +329,11 @@ def build_router(
     # built without one still answers — with the fallback for every lead.
     table = thresholds if thresholds is not None else ThresholdTable(
         resolved_thresholds_path(config),
+        models=lambda: (
+            models_of(post_table, onset_table)
+            if config.push.probability_source == "postprocess"
+            else LoadedModels()
+        ),
     )
     #: Model tables this router constructed itself — the only ones it loads.
     own_tables: list[Any] = []

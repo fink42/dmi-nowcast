@@ -139,7 +139,7 @@ from .push.paths import (
 )
 from .push.limits import PushLimitsMiddleware
 from .push.routes import build_router as build_push_router
-from .push.thresholds import ThresholdTable
+from .push.thresholds import ThresholdTable, loaded_models
 from .quality_report import (
     QualityReportTask,
     build_quality_report_task,
@@ -165,6 +165,9 @@ class HealthResponse(BaseModel):
     started_at: str
     last_cycle: str | None
     server_time: str
+    # No push limits belong to the loaded models, so no rain-start
+    # notifications are sent until matching limits arrive.
+    limits_mismatch: bool = False
 
 
 def _build_after_cycle(*services):
@@ -345,7 +348,11 @@ def create_app(
     # and the sync task (public) and the nightly fit (private) nudge it
     # when they replace the file. Constructing it costs nothing — it reads
     # the file on first use, not here.
-    push_thresholds = ThresholdTable(resolved_thresholds_path(config))
+    push_thresholds = ThresholdTable(
+        resolved_thresholds_path(config),
+        # Limits only mean something on the models they were fitted with.
+        models=lambda: loaded_models(engine, config.push.probability_source),
+    )
     if config.push.enabled:
         try:
             from .push.service import PushService
@@ -440,6 +447,9 @@ def create_app(
             started_at=started_at.isoformat(timespec="seconds"),
             last_cycle=last_cycle.isoformat(timespec="seconds") if last_cycle else None,
             server_time=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            limits_mismatch=bool(
+                request.app.state.push_thresholds.limits_mismatch
+            ),
         )
 
     @app.get("/frames/manifest.json", tags=["public"])
@@ -697,8 +707,8 @@ def create_app(
     ) -> ForecastPointResponse:
         """Point lookup into the latest in-memory national products (§A3).
 
-        Pure O(1) work — one pyproj point transform + array indexing into
-        the held grids, no numpy reductions — so it stays on the event loop
+        Pure O(1) work — one pyproj point transform, array indexing into the
+        held grids and one 1 km disc of the native field — so it stays on the event loop
         by design. 503 before the first successful national cycle; 400 for
         coordinates outside the composite grid; 422 for missing/invalid
         query parameters (FastAPI validation).
@@ -723,6 +733,8 @@ def create_app(
             products, geo, lat, lon,
             observed_mm_h=getattr(latest, "observed_mm_h", None),
             forecast_mm_h=getattr(latest, "forecast_mm_h", None),
+            rain_mm_h=getattr(latest, "rain_mm_h", None),
+            pixel_km=getattr(latest, "pixel_km", None),
         )
         if sample is None:
             raise HTTPException(
@@ -802,6 +814,9 @@ def create_app(
             postprocess_fitted_at_utc=(
                 _parse_stamp(post.fitted_at_utc)
                 if post is not None and post.active else None
+            ),
+            served_truth=(
+                post.truth if post is not None and post.active else None
             ),
             generated_at_utc=generated_at,
             forecast_mm_h=forecast_series,

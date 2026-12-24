@@ -13,9 +13,11 @@
  * renamed one loses the sections that no longer parse, which is the honest
  * outcome.
  */
+import { parseTruth, type Truth } from '$lib/i18n/truth';
 import { apiUrl } from '$lib/nowcast/manifest';
 import {
 	QUALITY_SCHEMA_VERSION,
+	type GaugeCheck,
 	type GaugeWindow,
 	type HeadlineReliability,
 	type HeadlineWarnings,
@@ -28,6 +30,7 @@ import {
 	type QualityReport,
 	type QualityThresholds,
 	type QualityWindows,
+	type RadarRule,
 	type RadarWindow,
 	type RainingNowCheck,
 	type ReliabilityBin,
@@ -233,6 +236,7 @@ function parseStation(raw: unknown): StationFeature | null {
 		kind: str(props.kind) ?? '',
 		n_events: counts.n_events,
 		brier_gauge: num(props.brier_gauge),
+		brier_radar: num(props.brier_radar),
 		warn_pod: num(props.warn_pod),
 		warn_far: num(props.warn_far),
 		warnings: counts.warnings,
@@ -270,6 +274,7 @@ function parseEvent(raw: unknown): VerifiedEvent | null {
 		eta_min: values.eta_min,
 		p_rain: values.p_rain,
 		gauge_onset_utc: iso(raw.gauge_onset_utc),
+		radar_onset_utc: iso(raw.radar_onset_utc),
 		outcome,
 		lead_error_min: num(raw.lead_error_min)
 	};
@@ -279,6 +284,19 @@ function parseEvents(raw: unknown): VerifiedEvent[] | null {
 	if (!Array.isArray(raw)) return null;
 	const events = raw.map(parseEvent).filter((event): event is VerifiedEvent => event !== null);
 	return events.length === 0 ? null : events;
+}
+
+function parseRadarRule(raw: unknown): RadarRule | null {
+	return isObject(raw)
+		? numbers(raw, ['wet_mm_h', 'radius_km', 'dry_min', 'tolerance_min', 'frame_min'] as const)
+		: null;
+}
+
+function parseGaugeCheck(raw: unknown): GaugeCheck | null {
+	const values = isObject(raw)
+		? numbers(raw, ['warnings', 'confirmed', 'share'] as const)
+		: null;
+	return values === null || values.warnings <= 0 ? null : values;
 }
 
 function parseMethods(raw: unknown): QualityMethods | null {
@@ -326,7 +344,8 @@ function parseMethods(raw: unknown): QualityMethods | null {
 		threshold_mm_h: threshold,
 		frame_age_range_min: [ageMin, ageMax],
 		subscriber_rule: rule,
-		sources: { radar, gauges }
+		sources: { radar, gauges },
+		radar_rule: parseRadarRule(raw.radar_rule)
 	};
 }
 
@@ -384,13 +403,15 @@ function parseLeadThreshold(lead: number, raw: unknown): LeadThresholdRow | null
  * fit omits the section, and null here is what the page renders as "not
  * fitted yet". A section with no readable horizon in it is the same thing.
  */
-function parseThresholds(raw: unknown): QualityThresholds | null {
+function parseThresholds(raw: unknown, truth: Truth): QualityThresholds | null {
 	if (!isObject(raw) || !isObject(raw.leads)) return null;
 	const leads: LeadThresholdRow[] = [];
 	for (const [key, value] of Object.entries(raw.leads)) {
 		const lead = key.trim() === '' ? null : num(Number(key));
 		if (lead === null) continue;
 		const row = parseLeadThreshold(lead, value);
+		// The radar cannot disagree with itself, whatever an old table says.
+		if (row !== null && truth === 'radar') row.agrees_with_radar = null;
 		if (row !== null) leads.push(row);
 	}
 	if (leads.length === 0) return null;
@@ -423,8 +444,10 @@ export function parseQuality(raw: unknown): QualityReport | null {
 		);
 	}
 
+	const truth = parseTruth(raw.truth);
 	return {
 		schema_version: version ?? 0,
+		truth,
 		generated_at_utc: generatedAt,
 		// Additive, and both null on any producer older than the hourly live
 		// refresh — the page falls back to the single "computed" line there.
@@ -437,7 +460,8 @@ export function parseQuality(raw: unknown): QualityReport | null {
 		stations: parseStations(raw.stations),
 		events: parseEvents(raw.events),
 		methods: parseMethods(raw.methods),
-		thresholds: parseThresholds(raw.thresholds)
+		thresholds: parseThresholds(raw.thresholds, truth),
+		gauge_check: truth === 'radar' ? parseGaugeCheck(raw.gauge_check) : null
 	};
 }
 

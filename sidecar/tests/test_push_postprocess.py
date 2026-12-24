@@ -927,7 +927,7 @@ class TestTheCycleWritesAndCountsTheBlock:
                 grid_features=_ng_grid_features(catalogue),
                 points=point_products,
                 products=products,
-                observed_grid=None,
+                native=native,
                 radar_ts_utc=RADAR_TS,
                 generated_at_utc=GENERATED_AT,
                 frame_age_min=14.0,
@@ -1034,7 +1034,7 @@ class TestTheCycleWritesAndCountsTheBlock:
                 grid_features=_ng_grid_features(catalogue),
                 points=point_products,
                 products=products,
-                observed_grid=None,
+                native=native,
                 radar_ts_utc=RADAR_TS,
                 generated_at_utc=GENERATED_AT,
                 frame_age_min=14.0,
@@ -1227,7 +1227,12 @@ class TestCyclePostprocess:
         assert set(columns) == (
             set(pp.feature_schema(LEADS).names)
             | {pp.post_column(lead) for lead in LEADS}
+            | {"model_wet", "model_onset"}
         )
+        # Which models wrote the probabilities; no onset model here.
+        assert columns["model_wet"] == table.fitted_at_utc
+        assert columns["model_onset"] is None
+        assert cycle.truth == "gauge"
 
 
 # ---------------------------------------------------------------------------

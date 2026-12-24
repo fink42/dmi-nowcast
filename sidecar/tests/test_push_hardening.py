@@ -675,7 +675,7 @@ def test_sync_keeps_prev_and_never_replaces_a_good_model_with_a_bad_one(
     assert tqp.anyio_run(sync.sync_once()).updated == 1
     assert tqp.anyio_run(sync.sync_once()).updated == 1
     assert json.loads(path.read_text()) == newer
-    prev = path.with_name(path.name + ".prev")
+    prev = path.with_name("postprocess.prev.json")
     assert json.loads(prev.read_text()) == good
 
     third = tqp.anyio_run(sync.sync_once())

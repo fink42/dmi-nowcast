@@ -34,6 +34,24 @@ qualifies, max F1", and the chosen cell scores the held-out month. The
 out-of-fold counts pool over months. CIs are a paired day-block bootstrap
 of the OOF rule minus served.
 
+``--truth radar`` grades every warning by the radar at the place instead
+(``dmi_nowcast_core.radar_truth``, from the rows' own ``observed_mm_h``): a
+warning is right when rain starts there in ``(t, t + L + 10]``. No gauge
+store is read. ``--served`` states today's rule per lead, and
+``--served-post-dir`` / ``--served-onset-dir`` the probabilities it runs on,
+when the models under test are not today's. ``--pick same-warnings`` chooses
+the cell that catches the most among those that warn no more often than
+today's rule, instead of the best F1.
+
+``--out-thresholds FILE`` writes the chosen AND cells, with a single p_post
+limit per lead for the fallback and the all-clear, as a
+``push_thresholds.json``. Under the radar truth it names the two models the
+limits belong to (``--wet-model`` / ``--onset-model``: the files that will be
+installed).
+
+The sanity gate holds the replay against the counts of the September 2026
+archive the study was written on. It runs on that archive only.
+
 Offline and read-only: parquet in, ``report.md`` / ``results.json`` out.
 
 Usage (from ``sidecar/``)::
@@ -64,7 +82,25 @@ for _p in (_REPO_ROOT / "src", _REPO_ROOT / "sidecar", _REPO_ROOT / "scripts"):
         sys.path.insert(0, str(_p))
 
 import eta_revision_study as ers  # noqa: E402
-from dmi_nowcast_core.postprocess import season_of_month  # noqa: E402
+from dmi_nowcast_core.postprocess import (  # noqa: E402
+    TARGET_ONSET,
+    TARGET_WET,
+    TRUTH_GAUGE,
+    TRUTH_KINDS,
+    TRUTH_RADAR,
+    season_of_month,
+    truth_kind,
+)
+from dmi_nowcast_core.push_rules import (  # noqa: E402
+    DEFAULT_PERSISTENCE_OBS,
+    DEFAULT_REARM_AFTER_MIN,
+)
+from dmi_nowcast_core.push_thresholds import (  # noqa: E402
+    DEFAULT_FALLBACK_THRESHOLD_PCT,
+    SCHEMA_VERSION,
+    validate_thresholds,
+)
+from dmi_nowcast_core.radar_truth import RADAR_WET_MM_H, radar_series  # noqa: E402
 from dmi_nowcast_core.warning_score import (  # noqa: E402
     DEFAULT_COVERAGE_GAP_MIN,
     DEFAULT_DRY_MIN,
@@ -79,11 +115,16 @@ from dmi_nowcast_core.warning_score import (  # noqa: E402
 from dmi_nowcast_sidecar.threshold_sweep import (  # noqa: E402
     FIT_MIN_USEFUL_LEAD_MIN,
     silent_gauge_sentence,
+    write_atomic,
 )
 
 LEADS = (20, 30, 45, 60)
-#: The shipped thresholds on p_post (thresholds_rp_trees_all).
+#: The shipped thresholds on p_post (thresholds_rp_trees_all). The default of
+#: ``--served``.
 SERVED_PCT = {20: 35, 30: 45, 45: 60, 60: 65}
+#: Joined rows of the archive the expected counts below were taken on
+#: (2025-12 to 2026-09, 272 day files). The gate means nothing elsewhere.
+GATE_ARCHIVE_ROWS = 4_018_648
 SWEEP_EXPECTED = ers.SWEEP_EXPECTED
 #: thresholds_onset_trees_all_low/sweep.md, lead 20 at 26 %.
 #:
@@ -114,14 +155,54 @@ US_PER_DAY = 86_400_000_000
 # ---------------------------------------------------------------------------
 
 
-def build_cells(leads: Sequence[int], blend: bool = False) -> list[tuple]:
-    """Cells ``(lead, family, x, y)``; x/y are percent (blend: x = w)."""
+def parse_served(text: str) -> dict[int, tuple[int, int]]:
+    """``"20=35,30=22/35"`` → ``{20: (0, 35), 30: (22, 35)}``.
+
+    One number is the single rule, ``p_post >= b``; ``a/b`` is the AND rule,
+    ``p_onset >= a AND p_post >= b`` (b may be 0).
+    """
+    out: dict[int, tuple[int, int]] = {}
+    for item in str(text or "").split(","):
+        if not item.strip():
+            continue
+        lead, _, rule = item.partition("=")
+        a, slash, b = rule.partition("/")
+        a, b = (int(a), int(b)) if slash else (0, int(a))
+        if not 0 <= a < 100 or not (0 if a else 1) <= b < 100:
+            raise ValueError(f"not a rule in percent: {item.strip()!r}")
+        out[int(lead)] = (a, b)
+    return out
+
+
+def parse_grid(text: str) -> tuple[int, ...]:
+    """``"35:85:5"`` → 35, 40, … 85; or a comma list."""
+    if ":" not in text:
+        grid = tuple(int(v) for v in text.split(",") if v.strip())
+    else:
+        lo, hi, *step = (int(v) for v in text.split(":"))
+        grid = tuple(range(lo, hi + 1, step[0] if step else 1))
+    if not grid or min(grid) < 0 or max(grid) >= 100:
+        raise ValueError(f"not a grid of percents: {text!r}")
+    return grid
+
+
+def build_cells(leads: Sequence[int], blend: bool = False, *,
+                served: Mapping[int, tuple[int, int]] | None = None,
+                a_grid: Sequence[int] = A_GRID, b_grid: Sequence[int] = B_GRID,
+                single: bool = False) -> list[tuple]:
+    """Cells ``(lead, family, x, y)``; x/y are percent (blend: x = w).
+
+    ``single`` adds the family ``post``, ``p_post >= y`` over ``b_grid``:
+    where the single limit of a thresholds file comes from.
+    """
     cells = []
     for lead in leads:
-        cells.append((lead, "served", 0, SERVED_PCT[lead]))
+        cells.append((lead, "served", *(served or {}).get(lead, (0, SERVED_PCT.get(lead, 0)))))
         cells += [(lead, "onset", a, 0) for a in ONSET_GRID]
-        cells += [(lead, "or", a, b) for a in A_GRID for b in B_GRID]
-        cells += [(lead, "and", a, b) for a in A_GRID for b in B_GRID]
+        cells += [(lead, "or", a, b) for a in a_grid for b in b_grid]
+        cells += [(lead, "and", a, b) for a in a_grid for b in b_grid]
+        if single:
+            cells += [(lead, "post", 0, b) for b in b_grid if b > 0]
         if blend:
             cells += [(lead, "blend", w, t) for w in BLEND_W for t in BLEND_T]
     return cells
@@ -140,7 +221,9 @@ def rule_column(p_onset: np.ndarray, p_post: np.ndarray, family: str,
     A row with a missing input the rule reads is NaN (the engine's replay
     skips it, as it skips a null probability).
     """
-    if family == "served":
+    if family == "served" and x > 0:
+        family = "and"
+    if family in ("served", "post"):
         fire, missing = _over(p_post, y), np.isnan(p_post)
     elif family == "onset":
         fire, missing = _over(p_onset, x), np.isnan(p_onset)
@@ -236,19 +319,44 @@ def join_onset(post: dict, onset: dict, leads: Sequence[int]) -> dict:
     return j
 
 
+def attach(rows: dict, other: dict, names: Mapping[str, str], log) -> None:
+    """Add ``other``'s columns to ``rows`` under new names, by (station, radar_ts).
+
+    A row ``other`` does not have gets NaN: the rule reading it is skipped
+    there, as it is on a null probability.
+    """
+    matched = total = 0
+    for sid, a in rows.items():
+        total += a["radar"].size
+        for name in names.values():
+            a[name] = np.full(a["radar"].size, np.nan)
+        b = other.get(sid)
+        if b is None:
+            continue
+        _, ia, ib = np.intersect1d(a["radar"], b["radar"], assume_unique=True, return_indices=True)
+        matched += ia.size
+        for source, name in names.items():
+            a[name][ia] = b[source][ib]
+    log(f"today's rows: {matched} of {total} matched for {', '.join(names.values())}")
+
+
 # ---------------------------------------------------------------------------
 # Replay and grading, per station
 # ---------------------------------------------------------------------------
 
 
 def score_station(arrays, onsets, known_until, cells, day0_us, n_days,
-                  gauge_known=None) -> dict:
+                  gauge_known=None, truth: str = TRUTH_GAUGE) -> dict:
     """``{cell: int array (n_days, 6)}`` of hits/late/fa/pending/misses/unscorable by UTC day.
 
     Warnings are dated by their send instant, misses by the onset.
     ``gauge_known`` is the station's ``KnownGrid`` (``None`` = nothing is
     ever unscorable, the pre-R5 grading).
+
+    Under the radar ``truth`` a warning is right when any start falls in its
+    window, however soon, so nothing is late and two warnings may share one.
     """
+    radar = truth == TRUTH_RADAR
     runs = ers.run_ids(arrays["radar"])
     radar_dt = [ers.to_dt(v) for v in arrays["radar"]]
     gen_dt = [ers.to_dt(v) for v in arrays["gen"]]
@@ -258,7 +366,12 @@ def score_station(arrays, onsets, known_until, cells, day0_us, n_days,
     coverage_by_lead = {}
     for cell in cells:
         lead, family, x, y = cell
-        col = rule_column(arrays[f"o{lead}"], arrays[f"p{lead}"], family, x, y)
+        p_onset, p_post = arrays[f"o{lead}"], arrays[f"p{lead}"]
+        if family == "served":
+            # Today's rule reads today's probabilities, when they were given.
+            p_onset = arrays.get(f"so{lead}", p_onset)
+            p_post = arrays.get(f"sp{lead}", p_post)
+        col = rule_column(p_onset, p_post, family, x, y)
         pushes, _ = ers.replay_pushes({**arrays, f"p{lead}": col}, lead, 50,
                                       runs=runs, radar_dt=radar_dt, gen_dt=gen_dt)
         pushes.sort(key=lambda i: (gen[i], i))
@@ -271,8 +384,8 @@ def score_station(arrays, onsets, known_until, cells, day0_us, n_days,
             lead_min=int(lead), tolerance_min=DEFAULT_TOLERANCE_MIN,
             dry_min=DEFAULT_DRY_MIN, onset_min_mm=DEFAULT_ONSET_MIN_MM,
             known_until=known_until, coverage=coverage_by_lead[lead],
-            min_useful_lead_min=FIT_MIN_USEFUL_LEAD_MIN,
-            gauge_known=gauge_known,
+            min_useful_lead_min=0.0 if radar else FIT_MIN_USEFUL_LEAD_MIN,
+            gauge_known=gauge_known, shared_onsets=radar,
         )
         counts = np.zeros((n_days, N_SLOTS), np.int32)
         for i, w in zip(pushes, res.warnings):
@@ -295,7 +408,8 @@ def _work(task):
     cells = [c for c in s["cells"] if c[0] == lead]
     return score_station(s["arrays"][station], s["onsets"].get(station, ()),
                          s["known_until"].get(station), cells, s["day0"], s["n_days"],
-                         gauge_known=s.get("known_grids", {}).get(station))
+                         gauge_known=s.get("known_grids", {}).get(station),
+                         truth=s.get("truth", TRUTH_GAUGE))
 
 
 def run_cells(shared: dict, stations, leads, workers: int, log) -> dict:
@@ -337,6 +451,16 @@ def _pr(c: np.ndarray) -> tuple[float, float]:
         return h / (h + fa), h / (h + late + miss)
 
 
+def _beats(m: Mapping, served: Mapping) -> bool:
+    """Better than served on both; a rule without a graded warning beats nothing."""
+    return all((m[key] or 0.0) > (served[key] or 0.0) for key in ("precision", "recall"))
+
+
+def _minus(m: Mapping, served: Mapping, key: str) -> str:
+    a, b = m[key], served[key]
+    return "–" if a is None or b is None else f"{a - b:+.3f}"
+
+
 def pick_cell(train: Mapping[tuple, np.ndarray], served: np.ndarray) -> tuple:
     """Max F1 among cells beating served on both precision and recall (>=).
 
@@ -357,8 +481,38 @@ def pick_cell(train: Mapping[tuple, np.ndarray], served: np.ndarray) -> tuple:
     return best, best_ok
 
 
+#: ``same-warnings`` accepts this much more than today's number: a cell is a
+#: step on a grid, and the last fraction of a percent is not a difference.
+SAME_WARNINGS_SLACK = 1.02
+
+
+def pick_same_warnings(train: Mapping[tuple, np.ndarray], served: np.ndarray) -> tuple:
+    """The cell with the most hits among those warning no more often than served.
+
+    Same shape and return as :func:`pick_cell`. When every cell warns more
+    often, the one that does so least.
+    """
+    def warnings(c):
+        return int(c[0] + c[1] + c[2])
+
+    limit = warnings(served) * SAME_WARNINGS_SLACK
+    sp, sr = _pr(served)
+    within = {cell: c for cell, c in train.items() if warnings(c) <= limit}
+    if within:
+        best = max(within, key=lambda cell: (int(within[cell][0]), -warnings(within[cell])))
+    elif train:
+        best = min(train, key=lambda cell: warnings(train[cell]))
+    else:
+        return None, False
+    p, r = _pr(train[best])
+    return best, bool(p >= sp and r >= sr)
+
+
+PICKERS = {"f1": pick_cell, "same-warnings": pick_same_warnings}
+
+
 def lomo(daily: Mapping[tuple, np.ndarray], served_cell: tuple, family_cells: Sequence[tuple],
-         day_month: np.ndarray) -> dict:
+         day_month: np.ndarray, pick=pick_cell) -> dict:
     """Leave-one-month-out: pick on the other months, score the held-out one.
 
     Returns the OOF per-day counts (n_days, N_SLOTS) and the pick per month.
@@ -369,7 +523,7 @@ def lomo(daily: Mapping[tuple, np.ndarray], served_cell: tuple, family_cells: Se
     for m in months:
         train_days = day_month != m
         train = {c: daily[c][train_days].sum(0) for c in family_cells}
-        cell, ok = pick_cell(train, daily[served_cell][train_days].sum(0))
+        cell, ok = pick(train, daily[served_cell][train_days].sum(0))
         if cell is None:
             continue
         held = day_month == m
@@ -402,7 +556,9 @@ def _f(v, d=3):
 
 
 def _cell_label(family: str, x, y) -> str:
-    if family == "served":
+    if family == "served" and x > 0:
+        family = "and"
+    if family in ("served", "post"):
         return f"p_post ≥ {y}"
     if family == "onset":
         return f"p_onset ≥ {x}"
@@ -418,16 +574,30 @@ def render_markdown(r: dict) -> str:
          f"Generated {r['generated_at_utc']}. Runtime {r['runtime_s']:.0f} s. "
          "Script `scripts/combined_rule_study.py`.", ""]
     j = r["join"]
+    if r["settings"].get("truth") == TRUTH_RADAR:
+        L += [f"Truth: the radar. A warning is right when rain of {RADAR_WET_MM_H} mm/h or more "
+              "(p90 within 1 km) starts at the place after 60 dry minutes, no later than the lead "
+              "plus 10 minutes after it was sent.", ""]
+    served_rule = r["settings"].get("served_rule")
+    if served_rule:
+        L += ["Today's rule: " + "; ".join(
+            f"{lead} min {_cell_label('served', *ab)}" for lead, ab in served_rule.items())
+            + (", on today's own probabilities." if r["settings"].get("served_dirs") else "."), ""]
     L += ["## Join and sanity gate", "",
           f"Join on (station_id, radar_ts), each side deduped last-file-wins: post rows {j['post_rows']}, "
           f"onset rows {j['onset_rows']}, matched {j['matched']}, post-only {j['post_only']}, "
           f"onset-only {j['onset_only']}; generated_at / ETA / observed mismatches on matched rows: "
           f"{j['gen_mismatch']} / {j['eta_mismatch']} / {j['observed_mismatch']}. "
           f"Stations scored: {r['stations_scored']}; station-days: {r['station_days']}.", "",
-          f"**{'PASSED' if r['sanity_gate']['passed'] else 'FAILED'}** (exact match required).", "",
-          "| check | expected | got |", "| --- | ---: | ---: |"]
-    for g in r["sanity_gate"]["rows"]:
-        L.append(f"| {g['check']} | {g['expected']} | {g['got']} |")
+          ]
+    if r["sanity_gate"].get("applies", True):
+        L += [f"**{'PASSED' if r['sanity_gate']['passed'] else 'FAILED'}** (exact match required).", "",
+              "| check | expected | got |", "| --- | ---: | ---: |"]
+        for g in r["sanity_gate"]["rows"]:
+            L.append(f"| {g['check']} | {g['expected']} | {g['got']} |")
+    else:
+        L.append("Sanity gate: not run. Its counts belong to the September 2026 archive and to the "
+                 "rule served then.")
     L.append("")
     unsc = r["sanity_gate"].get("unscorable")
     if unsc:
@@ -440,10 +610,13 @@ def render_markdown(r: dict) -> str:
         return "\n".join(L + ["The gate failed; no other number is reported."]) + "\n"
 
     L += ["## Out-of-sample (leave-one-month-out), pooled", "",
-          "Per held-out month the family's cell is chosen on the other months by max F1 subject to "
-          "precision ≥ served AND recall ≥ served on those months (else max F1). Δ = rule − served; "
-          f"95 % CI from a paired day-block bootstrap ({BOOTSTRAP_N} resamples). "
-          "Served thresholds were themselves fitted on the full window (in-sample), which favours served.", ""]
+          "Per held-out month the family's cell is chosen on the other months by "
+          + ("the most hits at no more warnings than served"
+             if r["settings"].get("pick") == "same-warnings" else
+             "max F1 subject to precision ≥ served AND recall ≥ served on those months (else max F1)")
+          + f". Δ = rule − served; 95 % CI from a paired day-block bootstrap ({BOOTSTRAP_N} resamples)."
+          + ("" if served_rule else " Served thresholds were themselves fitted on the full window "
+             "(in-sample), which favours served."), ""]
     for lead, e in r["leads"].items():
         L += [f"### Lead {lead} min", "",
               "| rule | warnings | hits | late | false alarms | unscorable | misses | precision | recall | F1 | warnings / station-day | Δprecision [95 % CI] | Δrecall [95 % CI] | months beating served in training |",
@@ -455,9 +628,10 @@ def render_markdown(r: dict) -> str:
                 ok = "–"
             else:
                 ci = x["bootstrap"]
-                d = (f"{m['precision'] - e['oof']['served']['pooled']['precision']:+.3f} "
+                sv = e["oof"]["served"]["pooled"]
+                d = (f"{_minus(m, sv, 'precision')} "
                      f"[{ci['d_precision_ci'][0]:+.3f}, {ci['d_precision_ci'][1]:+.3f}]",
-                     f"{m['recall'] - e['oof']['served']['pooled']['recall']:+.3f} "
+                     f"{_minus(m, sv, 'recall')} "
                      f"[{ci['d_recall_ci'][0]:+.3f}, {ci['d_recall_ci'][1]:+.3f}]")
                 ok = f"{sum(p['beats_served_in_train'] for p in x['picks'].values())}/{len(x['picks'])}"
             L.append(f"| {x['label']} | {m['warnings']} | {m['hits']} | {m['late']} | {m['false_alarms']} | "
@@ -504,7 +678,85 @@ def render_markdown(r: dict) -> str:
                  f"beats served on both out of sample: {'yes' if rec['beats_both_oof'] else 'no'}"
                  f"{' (both CIs exclude 0)' if rec['both_ci_positive'] else ''}.")
     L.append("")
+    if any("limits" in e for e in r["leads"].values()):
+        L += ["## Limits written to the thresholds file (full window)", "",
+              "| lead | rule | warnings | precision | recall | single p_post limit | warnings | precision | recall |",
+              "| ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |"]
+        for lead, e in r["leads"].items():
+            a, s = e["limits"]["and"], e["limits"]["post"]
+            L.append(f"| {lead} | {_cell_label('and', *a['cell'])} | {a['warnings']} | {_f(a['precision'])} | "
+                     f"{_f(a['recall'])} | {_cell_label('post', *s['cell'])} | {s['warnings']} | "
+                     f"{_f(s['precision'])} | {_f(s['recall'])} |")
+        L.append("")
     return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# The thresholds file
+# ---------------------------------------------------------------------------
+
+
+def model_stamp(path: Path, target: str, truth: str) -> str:
+    """``fitted_at_utc`` of the model at ``path``, which must be the right one."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    got = (str(doc.get("target") or TARGET_WET), truth_kind(doc.get("truth")))
+    if got != (target, truth):
+        raise ValueError(f"{path} is a {got[0]} model fitted on the {got[1]}, "
+                         f"wanted {target} on the {truth}")
+    stamp = str(doc.get("fitted_at_utc") or "")
+    if not stamp:
+        raise ValueError(f"{path} has no fitted_at_utc")
+    return stamp
+
+
+def thresholds_document(report: Mapping, *, truth: str, fallback_pct: int,
+                        window: Mapping, models: Mapping | None) -> dict:
+    """The chosen AND cells and single limits as a ``push_thresholds.json``.
+
+    ``models`` is the block naming the models these limits belong to; None
+    for the gauge-fitted ones, which the file format names by its absence.
+    Raises when the result is not a file the service would load.
+    """
+    radar = truth == TRUTH_RADAR
+    leads = {}
+    for lead, e in report["leads"].items():
+        m, single = e["limits"]["and"], e["limits"]["post"]
+        h, late, fa, miss = (m[k] for k in ("hits", "late", "false_alarms", "misses"))
+        a, b = m["cell"]
+        leads[str(lead)] = {
+            "threshold_pct": int(b), "onset_threshold_pct": int(a),
+            "single_threshold_pct": int(single["cell"][1]),
+            "insufficient": False,
+            "f1": m["f1"], "precision": m["precision"], "recall": m["recall"],
+            "far": fa / m["warnings"] if m["warnings"] else None,
+            "csi": skill_scores(h, fa, miss, late)["csi"],
+            "warnings": m["warnings"], "hits": h, "false_alarms": fa,
+            "misses": miss, "late": late,
+            "plateau": None, "radar_plateau": None, "agrees_with_radar": None,
+        }
+    doc = {
+        "schema_version": SCHEMA_VERSION,
+        "fitted_at_utc": report["generated_at_utc"],
+        "objective": {
+            "metric": report["settings"]["pick"],
+            "min_useful_lead_min": 0.0 if radar else FIT_MIN_USEFUL_LEAD_MIN,
+            # One cell is chosen, not a plateau, and no lead is held back.
+            "plateau_frac": 1.0, "min_warnings": 0,
+            "rearm_after_min": DEFAULT_REARM_AFTER_MIN,
+            "persistence_obs": DEFAULT_PERSISTENCE_OBS,
+            "tolerance_min": DEFAULT_TOLERANCE_MIN, "dry_min": DEFAULT_DRY_MIN,
+            **({} if radar else {"onset_min_mm": DEFAULT_ONSET_MIN_MM}),
+            "probability_column": "p_post_{lead}",
+        },
+        "window": dict(window),
+        "fallback_threshold_pct": int(fallback_pct),
+        "leads": leads,
+        **({} if models is None else {"models": dict(models)}),
+    }
+    problems = validate_thresholds(doc)
+    if problems:
+        raise ValueError("the thresholds file would be refused: " + "; ".join(problems))
+    return doc
 
 
 # ---------------------------------------------------------------------------
@@ -516,9 +768,37 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--post-dir", type=Path, required=True)
     ap.add_argument("--onset-dir", type=Path, required=True)
-    ap.add_argument("--corpus-dir", type=Path, required=True)
+    ap.add_argument("--corpus-dir", type=Path, default=None,
+                    help="gauge store root; required unless --truth radar")
+    ap.add_argument("--truth", default=TRUTH_GAUGE, choices=list(TRUTH_KINDS),
+                    help="who says whether a warning was right")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--leads", default="20,30,45,60")
+    ap.add_argument("--served", default=",".join(f"{k}={v}" for k, v in SERVED_PCT.items()),
+                    metavar="LEAD=B|LEAD=A/B,...",
+                    help="today's rule per lead, the reference: p_post >= B, "
+                         "or p_onset >= A AND p_post >= B")
+    ap.add_argument("--served-post-dir", type=Path, default=None,
+                    help="rows with today's p_post, when --post-dir holds "
+                         "another model's")
+    ap.add_argument("--served-onset-dir", type=Path, default=None,
+                    help="the same for p_onset")
+    ap.add_argument("--a-grid", default="10:40:2", metavar="LO:HI:STEP",
+                    help="percents tried for p_onset in the combined rules")
+    ap.add_argument("--b-grid", default="35:85:5", metavar="LO:HI:STEP",
+                    help="percents tried for p_post in the combined rules")
+    ap.add_argument("--pick", default="f1", choices=sorted(PICKERS),
+                    help="how a cell is chosen: best F1 among those beating "
+                         "today's rule, or the most hits at no more warnings "
+                         "than today's rule")
+    ap.add_argument("--out-thresholds", type=Path, default=None,
+                    help="also write the chosen limits as a push_thresholds.json")
+    ap.add_argument("--wet-model", type=Path, default=None,
+                    help="the postprocess.json these limits belong to")
+    ap.add_argument("--onset-model", type=Path, default=None,
+                    help="the postprocess_push.json these limits belong to")
+    ap.add_argument("--fallback-pct", type=int, default=DEFAULT_FALLBACK_THRESHOLD_PCT,
+                    help="the file's percent for a lead it does not carry")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--silent-gauge-share", type=float, default=0.0,
                     help="mask a station's whole UTC month as unknown when its "
@@ -544,6 +824,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     started = time.time()
     out = Path(args.out_dir)
+    radar_truth = args.truth == TRUTH_RADAR
+    models = None
+    try:
+        leads = [int(x) for x in args.leads.split(",") if x.strip()]
+        served = parse_served(args.served)
+        a_grid, b_grid = parse_grid(args.a_grid), parse_grid(args.b_grid)
+        if min(a_grid) < 1:
+            raise ValueError("--a-grid starts at 1: 0 is no onset rule at all")
+        if not args.render_only:
+            missing = [lead for lead in leads if lead not in served]
+            if missing:
+                raise ValueError(f"--served has no rule for lead(s) {missing}")
+            if not radar_truth and args.corpus_dir is None:
+                raise ValueError("--corpus-dir is required with --truth gauge")
+            if radar_truth and args.silent_gauge_share:
+                raise ValueError("--silent-gauge-share: not with --truth radar")
+            given = {TARGET_WET: args.wet_model, TARGET_ONSET: args.onset_model}
+            stamps = {target: model_stamp(path, target, args.truth)
+                      for target, path in given.items() if path is not None}
+            if radar_truth and args.out_thresholds is not None:
+                if len(stamps) < 2:
+                    raise ValueError("--out-thresholds with --truth radar needs "
+                                     "--wet-model and --onset-model")
+                models = {"truth": args.truth,
+                          "wet_fitted_at_utc": stamps[TARGET_WET],
+                          "onset_fitted_at_utc": stamps[TARGET_ONSET]}
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.render_only:
         report = json.loads((out / "results.json").read_text(encoding="utf-8"))
         (out / "report.md").write_text(render_markdown(report), encoding="utf-8")
@@ -552,86 +861,123 @@ def main(argv: Sequence[str] | None = None) -> int:
     def log(msg: str) -> None:
         print(f"[{time.time() - started:7.1f}s] {msg}", file=sys.stderr, flush=True)
 
-    leads = [int(x) for x in args.leads.split(",") if x.strip()]
     post, _ = ers.load_station_arrays(args.post_dir, leads, log=log)
     onset, onset_counts = load_onset(args.onset_dir, leads)
     log(f"onset: {onset_counts}")
     join = join_onset(post, onset, leads)
     del onset
     log(f"join: {join}")
+    if args.served_post_dir is not None:
+        today, _ = ers.load_station_arrays(args.served_post_dir, leads, log=log)
+        attach(post, today, {f"p{lead}": f"sp{lead}" for lead in leads}, log)
+        del today
+    if args.served_onset_dir is not None:
+        today, _ = load_onset(args.served_onset_dir, leads)
+        attach(post, today, {f"o{lead}": f"so{lead}" for lead in leads}, log)
+        del today
 
     stations = sorted(post)
     lo = min(int(a["radar"].min()) for a in post.values())
     hi = max(int(a["radar"].max()) for a in post.values())
     known_grids: dict = {}
     silent_months: list = []
-    onsets, known_until, _slots, dead = gauge_truth(
-        Path(args.corpus_dir), stations, (ers.to_dt(lo), ers.to_dt(hi)),
-        dry_min=DEFAULT_DRY_MIN, onset_min_mm=DEFAULT_ONSET_MIN_MM,
-        min_known_slots=DEFAULT_MIN_KNOWN_SLOTS, log=log, known_out=known_grids,
-        silent_share=float(args.silent_gauge_share), silent_out=silent_months)
+    if radar_truth:
+        series = radar_series(
+            np.concatenate([np.full(post[s]["radar"].size, s) for s in stations]),
+            np.concatenate([post[s]["radar"] for s in stations]) / 1e6,
+            np.concatenate([post[s]["observed"] for s in stations]))
+        onsets, known_until, dead = series.onsets(), series.known_until(), []
+        known_grids = series.known_grids()
+        log(f"radar truth: {int(series.starts.sum())} rain start(s) at "
+            f"{len(series.station_ids)} place(s)")
+    else:
+        onsets, known_until, _slots, dead = gauge_truth(
+            Path(args.corpus_dir), stations, (ers.to_dt(lo), ers.to_dt(hi)),
+            dry_min=DEFAULT_DRY_MIN, onset_min_mm=DEFAULT_ONSET_MIN_MM,
+            min_known_slots=DEFAULT_MIN_KNOWN_SLOTS, log=log, known_out=known_grids,
+            silent_share=float(args.silent_gauge_share), silent_out=silent_months)
     scored = [s for s in stations if s in known_until]
     day0 = lo - lo % US_PER_DAY
-    n_days = int((hi + (60 + DEFAULT_TOLERANCE_MIN) * ers.US_PER_MIN - day0) // US_PER_DAY) + 1
+    n_days = int((hi + (max(60, *leads) + DEFAULT_TOLERANCE_MIN) * ers.US_PER_MIN - day0) // US_PER_DAY) + 1
     station_days = sum(np.unique((post[s]["gen"] - day0) // US_PER_DAY).size for s in scored)
     day_dt = [ers.to_dt(day0 + d * US_PER_DAY) for d in range(n_days)]
     day_month = np.array([d.year * 12 + d.month - 1 for d in day_dt])
     day_season = np.array([season_of_month(d.month) for d in day_dt])
 
-    cells = build_cells(leads, blend=args.blend)
+    single = args.out_thresholds is not None
+    cells = build_cells(leads, blend=args.blend, served=served,
+                        a_grid=a_grid, b_grid=b_grid, single=single)
+    pick = PICKERS[args.pick]
     if args.gate_only:
         cells = [c for c in cells if c[1] == "served"
                  or (c[1] == "onset" and c[0] == ONSET_EXPECTED["lead"] and c[2] == ONSET_EXPECTED["pct"])]
     log(f"{len(scored)} scored stations, {len(cells)} cells, {n_days} days; {args.workers} workers")
     shared = {"arrays": post, "onsets": onsets, "known_until": known_until,
-              "known_grids": known_grids, "cells": cells, "day0": day0, "n_days": n_days}
+              "known_grids": known_grids, "truth": args.truth, "cells": cells, "day0": day0, "n_days": n_days}
     daily = run_cells(shared, scored, leads, int(args.workers), log)
 
     # --- sanity gate: exact ------------------------------------------------
     gate = []
+    shipped = {lead: (0, pct) for lead, pct in SERVED_PCT.items()}
+    applies = (
+        not radar_truth and join["matched"] == GATE_ARCHIVE_ROWS
+        and args.served_post_dir is None and args.served_onset_dir is None
+        and all(served[lead] == shipped.get(lead) for lead in leads)
+    )
     #: Additive (review R5): warnings the gate cells hold out as unscorable.
     gate_unscorable = {}
-    for lead in leads:
+    for lead in leads if applies else ():
         m = metrics(daily[(lead, "served", 0, SERVED_PCT[lead])].sum(0))
         gate_unscorable[f"served {lead} min @ {SERVED_PCT[lead]} %"] = m["unscorable"]
         for key in ("warnings", "hits"):
             gate.append({"check": f"served {lead} min @ {SERVED_PCT[lead]} % {key}",
                          "expected": SWEEP_EXPECTED[lead][key], "got": m[key]})
     oc = (ONSET_EXPECTED["lead"], "onset", ONSET_EXPECTED["pct"], 0)
-    if oc in daily:
+    if applies and oc in daily:
         m = metrics(daily[oc].sum(0))
         gate_unscorable["onset 20 min @ 26 %"] = m["unscorable"]
         for key in ("hits", "false_alarms", "late", "misses"):
             gate.append({"check": f"onset 20 min @ 26 % {key}", "expected": ONSET_EXPECTED[key],
                          "got": m[key]})
     passed = all(g["expected"] == g["got"] for g in gate)
-    log(f"sanity gate {'PASSED' if passed else 'FAILED'}: {gate}")
-    log(f"gate cells' unscorable warnings: {gate_unscorable}")
+    if applies:
+        log(f"sanity gate {'PASSED' if passed else 'FAILED'}: {gate}")
+        log(f"gate cells' unscorable warnings: {gate_unscorable}")
+    else:
+        log("sanity gate not run: not the archive and rule it was written for")
 
     report = {"generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
               "join": join, "onset_load": onset_counts, "dead_gauges": list(dead),
               "stations_scored": len(scored), "station_days": int(station_days),
-              "sanity_gate": {"passed": passed, "rows": gate, "unscorable": gate_unscorable},
+              "sanity_gate": {"applies": applies, "passed": passed, "rows": gate,
+                              "unscorable": gate_unscorable},
               "leads": {},
-              "settings": {"served_pct": SERVED_PCT, "onset_grid": ONSET_GRID, "a_grid": A_GRID,
-                           "b_grid": B_GRID, "blend": bool(args.blend), "bootstrap_n": BOOTSTRAP_N}}
+              "settings": {"served_pct": {lead: served[lead][1] for lead in leads},
+                           "onset_grid": ONSET_GRID, "a_grid": a_grid,
+                           "b_grid": b_grid, "truth": args.truth, "pick": args.pick, "blend": bool(args.blend), "bootstrap_n": BOOTSTRAP_N}}
+    if any(served[lead] != shipped.get(lead) for lead in leads):
+        report["settings"]["served_rule"] = {lead: list(served[lead]) for lead in leads}
+    if args.served_post_dir is not None or args.served_onset_dir is not None:
+        report["settings"]["served_dirs"] = [
+            None if d is None else str(d)
+            for d in (args.served_post_dir, args.served_onset_dir)]
     if args.silent_gauge_share > 0:
         report["settings"]["silent_gauge_share"] = float(args.silent_gauge_share)
         report["silent_gauge_months"] = silent_months
     if passed and not args.gate_only:
         families = ["onset", "or", "and"] + (["blend"] if args.blend else [])
         for lead in leads:
-            served_cell = (lead, "served", 0, SERVED_PCT[lead])
+            served_cell = (lead, "served", *served[lead])
             sd = daily[served_cell]
             served_m = metrics(sd.sum(0))
             e = {"served_in_sample": served_m, "oof": {}, "pareto": {}}
-            e["oof"]["served"] = {"label": _cell_label("served", 0, SERVED_PCT[lead]),
+            e["oof"]["served"] = {"label": _cell_label("served", *served[lead]),
                                   "pooled": served_m,
                                   "per_station_day": served_m["warnings"] / station_days}
             oof_daily = {}
             for fam in families:
                 fcells = [c for c in cells if c[0] == lead and c[1] == fam]
-                res = lomo(daily, served_cell, fcells, day_month)
+                res = lomo(daily, served_cell, fcells, day_month, pick)
                 pm = metrics(res["daily"].sum(0))
                 oof_daily[fam] = res["daily"]
                 e["oof"][fam] = {
@@ -643,20 +989,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 beat = []
                 for c in fcells:
                     cm = metrics(daily[c].sum(0))
-                    if (cm["precision"] or 0) > served_m["precision"] and (cm["recall"] or 0) > served_m["recall"]:
+                    if _beats(cm, served_m):
                         beat.append({"cell": list(c[2:]), **cm})
-                e["pareto"][fam] = sorted(beat, key=lambda c: -c["f1"])
+                e["pareto"][fam] = sorted(beat, key=lambda c: -(c["f1"] or 0.0))
             # Recommended family: both bootstrap CIs above 0, then both OOF
             # point deltas above 0, then the highest OOF F1.
             def rank(fam):
                 pm, ci = e["oof"][fam]["pooled"], e["oof"][fam]["bootstrap"]
-                both = pm["precision"] > served_m["precision"] and pm["recall"] > served_m["recall"]
+                both = _beats(pm, served_m)
                 sig = ci["d_precision_ci"][0] > 0 and ci["d_recall_ci"][0] > 0
-                return (sig, both, pm["f1"])
+                return (sig, both, pm["f1"] or 0.0)
             best = max(families, key=rank)
             bx = e["oof"][best]
-            full_cell, _ = pick_cell({c: daily[c].sum(0) for c in cells if c[0] == lead and c[1] == best},
-                                     sd.sum(0))
+
+            def on_all_days(fam):
+                cell, _ = pick({c: daily[c].sum(0) for c in cells if c[0] == lead and c[1] == fam},
+                               sd.sum(0))
+                return cell
+            full_cell = on_all_days(best)
             ci = bx["bootstrap"]
             e["recommended"] = {
                 "family": best, "cell": list(full_cell[2:]), "label": _cell_label(best, *full_cell[2:]),
@@ -668,12 +1018,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "rule": metrics(oof_daily[best][day_season == s].sum(0))}
                 for s in ("summer", "winter", "shoulder")
             }
+            if single:
+                e["limits"] = {}
+                for fam in ("and", "post"):
+                    cell = on_all_days(fam)
+                    e["limits"][fam] = {"cell": list(cell[2:]), **metrics(daily[cell].sum(0))}
             report["leads"][str(lead)] = e
     report["runtime_s"] = time.time() - started
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(report, indent=1, default=str) + "\n", encoding="utf-8")
     (out / "report.md").write_text(render_markdown(report), encoding="utf-8")
     log(f"wrote {out}/report.md and results.json")
+    if single and report["leads"]:
+        try:
+            doc = thresholds_document(
+                report, truth=args.truth, fallback_pct=args.fallback_pct, models=models,
+                window={"from": ers.to_dt(lo).isoformat(), "to": ers.to_dt(hi).isoformat(),
+                        "days": int(n_days), "stations": len(scored), "rows": int(join["post_rows"])})
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 3
+        write_atomic(args.out_thresholds, json.dumps(doc, indent=1) + "\n")
+        log(f"wrote {args.out_thresholds}")
     return 0 if passed else 3
 
 

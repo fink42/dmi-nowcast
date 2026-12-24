@@ -121,8 +121,8 @@ def test_the_study_records_the_silent_gauge_rule(
     tmp_path, small_silent_rule, monkeypatch,
 ):
     """End to end over two stations, one of them silent. The sanity gate is
-    pinned to the archive the study was written on, so it fails here (exit
-    3); the setting and the masked station-months are recorded either way."""
+    pinned to the archive the study was written on, so it is not run here;
+    the setting and the masked station-months are recorded."""
     monkeypatch.setattr(study, "ProcessPoolExecutor", _InlinePool)
     import json
     from datetime import datetime, timedelta, timezone
@@ -160,16 +160,157 @@ def test_the_study_records_the_silent_gauge_rule(
         assert study.main([
             "--post-dir", str(tmp_path / "run"), "--onset-dir", str(tmp_path / "run"),
             "--corpus-dir", str(tmp_path / "corpus"), "--out-dir", str(tmp_path / name),
-            "--workers", "1", "--gate-only", *extra]) == 3
+            "--workers", "1", "--gate-only", *extra]) == 0
         return (json.loads((tmp_path / name / "results.json").read_text()),
                 (tmp_path / name / "report.md").read_text())
 
     off, off_md = run("off")
     assert "silent_gauge_share" not in off["settings"] and "silent_gauge_months" not in off
     assert "Silent station-months" not in off_md
+    assert off["sanity_gate"]["applies"] is False and off["sanity_gate"]["rows"] == []
+    assert "not run" in off_md and "FAILED" not in off_md
     on, on_md = run("on", "--silent-gauge-share", "0.2")
     assert on["settings"]["silent_gauge_share"] == 0.2
     assert [(r["station_id"], r["month"]) for r in on["silent_gauge_months"]] == [("06120", "2026-06")]
     assert "06120 2026-06 (0.00 % wet" in on_md
     # The silent station has no known slot left, so it is not scored at all.
     assert (off["stations_scored"], on["stations_scored"]) == (2, 1)
+
+
+# ---------------------------------------------------------------------------
+# Other rules, other leads, the radar as the truth, a thresholds file
+# ---------------------------------------------------------------------------
+
+
+def test_todays_rule_and_the_grids_are_arguments():
+    assert study.parse_served("20=35,30=22/35,60=30/0") == {
+        20: (0, 35), 30: (22, 35), 60: (30, 0)}
+    for bad in ("20=0", "20=0/0", "20=22/100", "20="):
+        with pytest.raises(ValueError):
+            study.parse_served(bad)
+    assert study.parse_grid("10:40:2") == study.A_GRID
+    assert study.parse_grid("35:85:5") == study.B_GRID
+    assert study.parse_grid("47,50") == (47, 50)
+    # The defaults are the study's own cells, unchanged.
+    default = study.build_cells(study.LEADS)
+    assert default == study.build_cells(
+        study.LEADS, served={lead: (0, pct) for lead, pct in study.SERVED_PCT.items()})
+    assert (30, "served", 0, 45) in default
+    assert (15, "served", 22, 35) in study.build_cells([15], served={15: (22, 35)})
+    # An AND rule as today's rule is the AND rule.
+    po, pp = np.array([0.3, 0.3, 0.1]), np.array([0.4, 0.3, 0.9])
+    np.testing.assert_array_equal(study.rule_column(po, pp, "served", 22, 35), [1, 0, 0])
+
+
+def test_same_warnings_takes_the_most_hits_within_todays_number():
+    served = _counts(20, 0, 80, 60)
+    train = {
+        ("and", "more"): _counts(60, 0, 60, 20),     # 120 warnings: too many
+        ("and", "best"): _counts(45, 0, 55, 35),     # 100
+        ("and", "fewer"): _counts(40, 0, 10, 40),
+    }
+    assert study.pick_same_warnings(train, served) == (("and", "best"), True)
+    assert study.pick_same_warnings(
+        {("and", "more"): train[("and", "more")]}, served)[0] == ("and", "more")
+    assert study.pick_same_warnings({}, served) == (None, False)
+
+
+def _model_file(path: Path, target: str, truth: dict | None, stamp: str) -> Path:
+    import json
+
+    path.write_text(json.dumps({
+        "target": target, "fitted_at_utc": stamp,
+        **({} if truth is None else {"truth": truth})}))
+    return path
+
+
+@pytest.fixture
+def radar_rows(tmp_path: Path) -> Path:
+    """Two places over two months. Rain starts at 12:00 every day; the new
+    models see it 30 minutes ahead, and once a day something that is not
+    there. Today's models only see the false one."""
+    from datetime import datetime, timedelta, timezone
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    days = [datetime(2026, m, d, tzinfo=timezone.utc) for m in (10, 11) for d in range(1, 6)]
+    rows, new, old = [], [], []
+    for day in days:
+        for s in ("06180", "06120"):
+            for k in range(36, 108):                 # 06:00 to 17:50
+                rows.append((day + timedelta(minutes=10 * k), s, 2.0 if 72 <= k < 78 else 0.0))
+                real, false = 69 <= k < 78, 96 <= k < 98
+                new.append(0.8 if real else 0.4 if false else 0.05)
+                old.append(0.8 if false else 0.05)
+    base = {
+        "radar_ts": pa.array([r[0] for r in rows], pa.timestamp("us", tz="UTC")),
+        "generated_at": pa.array([r[0] for r in rows], pa.timestamp("us", tz="UTC")),
+        "station_id": [r[1] for r in rows],
+        "observed_mm_h": pa.array([r[2] for r in rows], pa.float64()),
+        **{c: pa.array([v] * len(rows), pa.float64()) for c, v in (
+            ("eta_min", 25.0), ("intensity_mm_h", 1.0), ("forecast_now_mm_h", 0.0))},
+    }
+    for name, p in (("new", new), ("old", old)):
+        (tmp_path / name).mkdir()
+        pq.write_table(pa.table({
+            **base,
+            **{f"{kind}_{lead}": pa.array(p, pa.float64())
+               for kind in ("p_post", "p_onset") for lead in (15, 30)},
+        }), tmp_path / name / "a.parquet")
+    return tmp_path
+
+
+def test_a_radar_study_writes_limits_for_its_two_models(radar_rows: Path, monkeypatch):
+    import json
+
+    from dmi_nowcast_core.push_thresholds import (
+        LoadedModels, limits_match, load_thresholds, onset_rule)
+    from dmi_nowcast_core.radar_truth import truth_header
+
+    monkeypatch.setattr(study, "ProcessPoolExecutor", _InlinePool)
+    root = radar_rows
+    wet = _model_file(root / "w.json", "wet", truth_header(), "2026-12-28T10:00:00+00:00")
+    onset = _model_file(root / "o.json", "onset", truth_header(), "2026-12-28T11:00:00+00:00")
+    limits = root / "push_thresholds.json"
+    args = [
+        "--post-dir", str(root / "new"), "--onset-dir", str(root / "new"),
+        "--served-post-dir", str(root / "old"), "--served-onset-dir", str(root / "old"),
+        "--out-dir", str(root / "out"), "--truth", "radar", "--leads", "15,30",
+        "--served", "15=22/35,30=45", "--a-grid", "20,50", "--b-grid", "20,50",
+        "--pick", "same-warnings", "--workers", "1", "--out-thresholds", str(limits)]
+    assert study.main(args) == 2                     # which models?
+    assert not limits.exists()
+    assert study.main([*args, "--wet-model", str(wet), "--onset-model", str(wet)]) == 2
+    assert study.main([*args, "--wet-model", str(wet), "--onset-model", str(onset)]) == 0
+
+    result = json.loads((root / "out" / "results.json").read_text())
+    assert result["sanity_gate"]["applies"] is False
+    lead = result["leads"]["30"]
+    # Today's rule sends one warning a day and place, and none is right.
+    assert (lead["served_in_sample"]["warnings"], lead["served_in_sample"]["hits"]) == (20, 0)
+    best = lead["limits"]["and"]
+    assert (best["warnings"], best["hits"], best["misses"]) == (20, 20, 0)
+    report = (root / "out" / "report.md").read_text()
+    assert "Truth: the radar" in report and "on today's own probabilities" in report
+
+    doc = load_thresholds(limits)
+    assert doc is not None
+    assert onset_rule(doc, 30) == (tuple(best["cell"])[0], 50)
+    assert doc["leads"]["30"]["precision"] == 1.0
+    assert sorted(doc["leads"]) == ["15", "30"]
+    assert limits_match(doc, LoadedModels(
+        "radar", "2026-12-28T10:00:00+00:00", "radar", "2026-12-28T11:00:00+00:00"))
+
+
+def test_a_model_of_another_truth_is_refused(tmp_path: Path, capsys):
+    gauge = _model_file(tmp_path / "w.json", "wet", None, "2026-09-24T10:00:00+00:00")
+    assert study.main([
+        "--post-dir", str(tmp_path), "--onset-dir", str(tmp_path),
+        "--out-dir", str(tmp_path / "out"), "--truth", "radar",
+        "--wet-model", str(gauge)]) == 2
+    assert "fitted on the gauge" in capsys.readouterr().err
+    assert study.main([
+        "--post-dir", str(tmp_path), "--onset-dir", str(tmp_path),
+        "--out-dir", str(tmp_path / "out")]) == 2
+    assert "--corpus-dir is required" in capsys.readouterr().err

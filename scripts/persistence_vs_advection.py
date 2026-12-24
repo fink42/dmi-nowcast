@@ -50,7 +50,7 @@ are at radar times. That is the same integrator, only a different target.
 Reduction and truth
 -------------------
 Every field -- rain at t, each advected field, and each truth frame -- is
-reduced with ``observed_rain_grid(field, downsample_factor=4)``: block-wise
+reduced with ``observed_rain_grid(field, downsample_factor=4)``: 1 km disc
 p90 on the x4 product grid, exactly the grid and statistic the service
 samples for a point. Wet := >= 0.5 mm/h (the live
 ``forecast.rain_threshold_mm_h``). A pixel counts at a horizon only if it is

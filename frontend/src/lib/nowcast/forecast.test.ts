@@ -75,6 +75,7 @@ describe('fetchPointForecast', () => {
 			// A body without `probability_source` is a sidecar older than the
 			// model: the curve is what it served, and saying so is not a guess.
 			probabilitySource: 'curve',
+			servedTruth: 'gauge',
 			source: 'server'
 		});
 	});
@@ -220,5 +221,11 @@ describe('withServedProbabilities', () => {
 	it('reads a server without a source as the curve', () => {
 		const older = { ...server, probabilitySource: null };
 		expect(withServedProbabilities(client, older).probabilitySource).toBe('curve');
+	});
+
+	it('takes over what the served model was fitted against, gauges when unsaid', () => {
+		const radar = { ...server, servedTruth: 'radar' as const };
+		expect(withServedProbabilities(client, radar).servedTruth).toBe('radar');
+		expect(withServedProbabilities(client, server).servedTruth).toBe('gauge');
 	});
 });

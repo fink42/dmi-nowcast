@@ -62,7 +62,9 @@ curves, ``validate_thresholds`` for the thresholds, the
 ``postprocess.json``, ``onset`` for ``postprocess_push.json``) for the two
 models, a minimal shape for the catalogue and the quality report — and
 only then renamed over the target. The replaced file is kept beside it as
-``<name>.prev`` (hard link, so there is never an instant with no file).
+``<stem>.prev<suffix>`` (hard link, so there is never an instant with no
+file) — the name every other writer uses, and the one the threshold table
+falls back to while the models its limits belong to are still on their way.
 A rejected body leaves the file in service untouched; its ETag is
 remembered and sent back, so the same bad body is not re-downloaded every
 interval. Hashing, parsing and writing all run in ``asyncio.to_thread`` —
@@ -94,7 +96,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from dmi_nowcast_core.calibrate import load_calibration_curves
 from dmi_nowcast_core.postprocess import TARGET_ONSET, TARGET_WET
-from dmi_nowcast_core.push_thresholds import validate_thresholds
+from dmi_nowcast_core.push_thresholds import previous_path, validate_thresholds
 
 from .config import Config
 from .gauge_history import resolved_gauge_points_path
@@ -220,9 +222,9 @@ def validation_problem(name: str, path: Path) -> str | None:
 
 
 def _keep_previous(path: Path) -> None:
-    """``path`` → ``path.prev``, leaving ``path`` itself in place."""
-    prev = path.with_name(path.name + ".prev")
-    staging = path.with_name(f".{path.name}.prev.tmp")
+    """Keep ``path`` as ``<stem>.prev<suffix>``, leaving it in place."""
+    prev = previous_path(path)
+    staging = path.with_name(f".{prev.name}.tmp")
     try:
         if staging.exists():
             staging.unlink()
@@ -253,7 +255,7 @@ def install_file(
     ``status`` is ``"unchanged"`` (same bytes as the file in service),
     ``"updated"`` or ``"failed"`` (``error`` says why; nothing touched).
     Order: hash → tmp write + fsync → validate the tmp with the real
-    loader → hard-link the old file to ``.prev`` → rename → fsync the dir.
+    loader → hard-link the old file to its ``.prev`` name → rename → fsync the dir.
     """
     digest = hashlib.sha256(body).hexdigest()
     current = known_digest if known_digest is not None else _sha256_file(path)

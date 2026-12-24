@@ -632,7 +632,7 @@ def _observed_field(
 
     Z–R with the file's OWN ``zr-a`` / ``zr-b`` (``parse_composite`` reads
     them from ``/how``; the plan's 200/1.6 is a default, not a constant),
-    the 53 dBZ / 100 mm/h caps from ``transform``, then the same block-wise
+    the 53 dBZ / 100 mm/h caps from ``transform``, then the same 1 km disc
     p90 reduction the live ``observed_mm_h`` product uses — so a pixel in
     the bundle means what the same pixel means on the website.
 
@@ -643,7 +643,11 @@ def _observed_field(
     rain = dbz_to_rain_rate(
         composite.reflectivity_dbz, zr_a=composite.zr_a, zr_b=composite.zr_b,
     )
-    return observed_rain_grid(rain, downsample_factor=downsample_factor)
+    return observed_rain_grid(
+        rain,
+        downsample_factor=downsample_factor,
+        pixel_km=float(composite.xscale_m) / 1000.0,
+    )
 
 
 def _short_reason(label: str, exc: Exception) -> str:
@@ -709,8 +713,8 @@ def encoding_metadata(*, downsample_factor: int) -> dict:
 
     The grayscale entry carries the exact ``scale`` / ``offset`` / ``nodata``
     the sampler inverts (``value = level * scale + offset``, 255 → null) and
-    names the reduction, because "2 km pixel" and "p90 of the 16 native
-    pixels under it" are different claims and only the second is true.
+    names the reduction, because "2 km pixel" and "p90 of the native pixels
+    within 1 km of its corner" are different claims and only the second is true.
 
     The overlay entry names the colormap and the alpha ramp rather than
     implying a legend can be reconstructed from the image: light rain is
@@ -729,9 +733,10 @@ def encoding_metadata(*, downsample_factor: int) -> dict:
             "offset": spec.offset,
             "nodata": NODATA_LEVEL,
             "reduction": (
-                f"block p90 over {downsample_factor}x{downsample_factor} native "
-                "500 m pixels (national.observed_rain_grid); a block is nodata "
-                "only when every native pixel in it is"
+                "p90 over the native pixels within 1 km of the grid point "
+                f"(every {downsample_factor} native pixels, "
+                "national.observed_rain_grid); nodata when fewer than half of "
+                "them are valid"
             ),
             "source": (
                 "DMI column-max composite, Marshall-Palmer Z-R with the file's "

@@ -20,6 +20,7 @@
  * divides the native index by `f`.
  */
 import proj4 from 'proj4';
+import type { Truth } from '$lib/i18n/truth';
 import type { ArtifactEntry, GridBlock, Manifest } from './manifest';
 import { findArtifact, isCalibrated } from './manifest';
 import { cellMotion, type CellMotion } from './motion';
@@ -200,6 +201,8 @@ export interface PointForecast {
 	 * the model", never as a claim either way.
 	 */
 	probabilitySource?: 'postprocess' | 'curve' | null;
+	/** What the model was fitted against; picks the panel's wording. */
+	servedTruth?: Truth;
 	/** Where the numbers came from — shown in the panel, honestly. */
 	source: 'client' | 'server';
 }

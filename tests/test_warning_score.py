@@ -710,10 +710,10 @@ def test_a_day_written_before_threshold_pct_reads_back_null(
     )
 
     # A parquet in the schema as it was before the column: no
-    # ``threshold_pct`` field at all.
+    # ``threshold_pct`` field at all, and no model names either.
     old_schema = pa.schema([
         field for field in decision_schema((30,))
-        if field.name != "threshold_pct"
+        if field.name not in ("threshold_pct", "model_wet", "model_onset")
     ])
     row = {**_base_row(), "p_rain_30": 0.7}
     old = pa.table(
@@ -730,6 +730,8 @@ def test_a_day_written_before_threshold_pct_reads_back_null(
     # 1. The alignment used by the sweep, the live merge and the replay.
     aligned = align_decision_table(pq.read_table(path), (30,))
     assert aligned.to_pylist()[0]["threshold_pct"] is None
+    assert aligned.to_pylist()[0]["model_wet"] is None
+    assert aligned.to_pylist()[0]["model_onset"] is None
 
     # 2. The report's own projected read, which pins the schema.
     rows = _read_decision_parquet(path)
@@ -737,10 +739,12 @@ def test_a_day_written_before_threshold_pct_reads_back_null(
 
     # 3. A day with the column concatenates with one without it.
     new = decision_table(
-        [{**row, "threshold_pct": 60}], leads_min=(30,),
+        [{**row, "threshold_pct": 60, "model_wet": "2026-12-28"}],
+        leads_min=(30,),
     )
     merged = pa.concat_tables([aligned, align_decision_table(new, (30,))])
     assert [r["threshold_pct"] for r in merged.to_pylist()] == [None, 60]
+    assert [r["model_wet"] for r in merged.to_pylist()] == [None, "2026-12-28"]
 
 
 def test_concat_of_nothing_is_an_empty_typed_table() -> None:

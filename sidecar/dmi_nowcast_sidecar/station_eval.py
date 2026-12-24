@@ -91,7 +91,14 @@ from dmi_nowcast_core.warning_score import (
 
 from .config import Config
 from .national_sample import sample_point
-from .push.engine import INITIAL_STATE, Observation, Rules, SubState, evaluate
+from .push.engine import (
+    INITIAL_STATE,
+    Decision,
+    Observation,
+    Rules,
+    SubState,
+    evaluate,
+)
 from .workers import release_arrow_pool, run_in_pool
 
 _log = structlog.get_logger(__name__)
@@ -494,6 +501,8 @@ class StationEvalService:
             # frame the same way the products are: one frame's features
             # must never be stamped with another frame's timestamp.
             self._postprocess_for(radar_ts),
+            getattr(latest, "rain_mm_h", None),
+            getattr(latest, "pixel_km", None),
         )
         if summary is not None:
             self._last_radar_ts = radar_ts
@@ -657,6 +666,8 @@ class StationEvalService:
         observed_mm_h: Any = None,
         forecast_mm_h: Any = None,
         postprocess: Any = None,
+        rain_mm_h: Any = None,
+        pixel_km: float | None = None,
     ) -> dict | None:
         """Sample, decide, persist. Blocking; returns None when it did nothing."""
         self._ensure_loaded()
@@ -682,6 +693,12 @@ class StationEvalService:
         lead = int(self.config.station_eval.rules.lead_min)
         threshold_pct, threshold_source = self._threshold()
         onset = self._onset_rule() if threshold_source != "config" else None
+        # No limits belong to the loaded models: the service sends nothing
+        # (``push.service``), so the virtual subscribers get nothing either.
+        # The rows are still written, for their features and probabilities.
+        mismatch = threshold_source != "config" and bool(
+            getattr(self._thresholds, "limits_mismatch", False)
+        )
         onset_fallbacks = 0
 
         rows: list[dict] = []
@@ -700,6 +717,8 @@ class StationEvalService:
                     products, geo, point["lat"], point["lon"],
                     observed_mm_h=observed_mm_h,
                     forecast_mm_h=forecast_mm_h,
+                    rain_mm_h=rain_mm_h,
+                    pixel_km=pixel_km,
                 )
                 series = sample.forecast_mm_h if sample else None
                 # The feature columns and ``p_post_<lead>`` for this
@@ -733,8 +752,9 @@ class StationEvalService:
                 )
                 if onset is not None and obs.p_onset is None:
                     onset_fallbacks += 1
-                decision = evaluate(
-                    self._states.get(station, INITIAL_STATE),
+                before = self._states.get(station, INITIAL_STATE)
+                decision = Decision(before, "none") if mismatch else evaluate(
+                    before,
                     obs,
                     threshold_pct=threshold_pct,
                     quiet=None,
@@ -776,12 +796,14 @@ class StationEvalService:
                 # with the nightly refit, so a row is only interpretable
                 # beside the rule it was taken under — see
                 # ``warning_score.DECISION_COLUMNS``.
-                "threshold_pct": threshold_pct,
+                "threshold_pct": None if mismatch else threshold_pct,
                 # Additive (Phase H): the features the nightly refit
                 # trains on and the probability the decision above was
                 # actually taken on. Unknown to every existing reader,
                 # which is the point — ``align_decision_table`` drops
-                # them and the sweep asks for them by name.
+                # them and the sweep asks for them by name. With them come
+                # ``model_wet`` / ``model_onset``, the models that wrote
+                # the probabilities.
                 **extras,
             })
         if not rows:
@@ -825,6 +847,7 @@ class StationEvalService:
             # is no usable table.
             "threshold_pct": threshold_pct,
             "threshold_source": threshold_source,
+            "limits_mismatch": mismatch,
             # S11: the onset AND rule's percent (None = single threshold)
             # and the rows that fell back to the single rule without p_onset.
             "onset_threshold_pct": None if onset is None else onset[0],

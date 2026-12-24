@@ -330,6 +330,21 @@ def _read_partition(config: Config, instant=RADAR_TS) -> list[dict]:
     return pq.read_table(partition_path(config, instant)).to_pylist()
 
 
+async def test_the_observation_is_read_at_the_station_itself(
+    config: Config,
+) -> None:
+    """The native field wins over the product grid: ``observed_mm_h`` is the
+    1 km disc around the gauge."""
+    engine = _engine(_products(), observed=0.0)
+    native = np.zeros((16, 16), np.float32)
+    native[2:6, 2:6] = 3.0                      # around 06180 at (4, 4)
+    engine.national_latest.rain_mm_h = native
+    engine.national_latest.pixel_km = 0.5
+    await StationEvalService(config, engine).after_cycle(_cycle_result())
+    rows = {r["station_id"]: r["observed_mm_h"] for r in _read_partition(config)}
+    assert rows == {"06180": pytest.approx(3.0), "06120": pytest.approx(0.0)}
+
+
 async def test_the_step_appends_one_row_per_station(config: Config) -> None:
     service = StationEvalService(config, _engine(_products(), observed=0.0))
     await service.after_cycle(_cycle_result())
@@ -763,6 +778,28 @@ def test_append_rows_merges_into_a_partition_without_the_new_columns(
     by_station = {r["station_id"]: r for r in rows}
     assert by_station["06180"]["p_rain_30"] is None      # backfilled unknown
     assert by_station["06120"]["p_rain_30"] == pytest.approx(0.9)
+
+
+async def test_a_row_names_the_models_behind_its_probabilities(
+    config: Config, tmp_path: Path,
+) -> None:
+    """Null for a model that was not there, and in every older row."""
+    import pyarrow.parquet as pq
+
+    path = partition_path(config, RADAR_TS)
+    earlier = RADAR_TS - timedelta(minutes=10)
+    append_rows(path, [_row("06180", earlier)], (10, 20, 30))
+    old = pq.read_table(path).drop_columns(["model_wet", "model_onset"])
+    pq.write_table(old, path)
+
+    cycle = _cycle_postprocess(_postprocess_table(tmp_path))
+    service = StationEvalService(config, _engine(_products(), postprocess=cycle))
+    await service.after_cycle(_cycle_result())
+    rows = {(r["radar_ts"], r["station_id"]): r for r in _read_partition(config)}
+    assert len(rows) == 3
+    assert rows[RADAR_TS, "06180"]["model_wet"] == cycle.fitted_at_utc is not None
+    assert rows[RADAR_TS, "06180"]["model_onset"] is None
+    assert rows[earlier, "06180"]["model_wet"] is None
 
 
 def test_append_rows_keeps_a_lead_the_partition_already_had(

@@ -237,11 +237,27 @@ export const en: Catalog = {
 	quality: {
 		title: 'How good are we?',
 		description:
-			'How good the nowcast and the rain notifications are, measured against DMI’s radar and DMI’s rain gauges.',
+			'How good the forecast and the rain notifications are, measured on what happened afterwards.',
 		lead: 'These numbers are measured against two truths that see different things: the radar, which covers the whole country, and DMI’s rain gauges, which measure what a person feels.',
 		loading: 'Loading the numbers …',
 		error: 'The numbers could not be loaded. Please try again shortly.',
 		notMeasured: 'Not measured yet.',
+		/** Only when the radar is the truth: the one line the gauges have on the page. */
+		gaugeCheck: (confirmed: string, total: string, share: string) =>
+			`Rain gauges on the ground confirmed ${confirmed} of ${total} notifications (${share}).`,
+		/** What “rain” and “right” mean when the radar is the truth. Said here and nowhere else. */
+		definitions: {
+			title: 'What is rain, and what is a right notification?',
+			rain: (mmH: string, km: string) =>
+				`It is raining when the radar shows at least ${mmH} mm of rain an hour within ${km} km of the place.`,
+			start: (dryMin: number) =>
+				`Rain starts when the radar shows rain after at least ${dryMin} minutes without any.`,
+			right: (leadMin: number, extraMin: number, frameMin: number) =>
+				`A notification is right when the rain starts within about ${leadMin} minutes. We add ${extraMin} minutes, because there is only one radar image every ${frameMin} minutes.`,
+			caught: (leadMin: number, extraMin: number) =>
+				`We had warned about the rain when a notification was sent no more than ${leadMin} + ${extraMin} minutes before it started.`,
+			missing: 'If a radar image is missing, we do not guess. That notification is left out.'
+		},
 		generatedAt: (when: string) => `Computed ${when}.`,
 		/**
 		 * Two ages, because the page has two: the live half is rebuilt every
@@ -486,5 +502,157 @@ export const en: Catalog = {
 		title: 'Page not found',
 		body: 'The page you are looking for does not exist.',
 		backToMap: 'Back to the map'
+	},
+	/** The wording when the numbers are held against the radar; see ./truth.ts. */
+	radarTruth: {
+		panel: {
+			gaugeCalibratedNote:
+				'The percentages show how likely it is that the radar sees rain over this place. Some of that rain never reaches the ground.',
+			calibratedBadge: 'Checked',
+			calibratedTooltip: 'We have compared our percentages with what the radar saw afterwards.',
+			uncalibratedBadge: 'Not checked',
+			uncalibratedTooltip:
+				'Right now the percentages are not adjusted to what the radar usually shows afterwards.'
+		},
+		push: {
+			factTable: (pct: number, date: string) =>
+				`You are notified at ${pct}% or more. The limit was set on ${date} from the rain on the radar.`,
+			factTableUndated: (pct: number) =>
+				`You are notified at ${pct}% or more. The limit is set from the rain on the radar.`,
+			factOnset: (onsetPct: number, postPct: number, date: string | null) =>
+				`You are notified when the chance that rain starts is at least ${onsetPct}%${postPct > 0 ? `, and the chance of rain is at least ${postPct}%` : ''}. ${postPct > 0 ? 'The limits were' : 'The limit was'} set ${date ? `on ${date} ` : ''}from the rain on the radar.`,
+			summaryOnset: (coordinates: string, leadMin: number, onsetPct: number, postPct: number) =>
+				`You will be notified at ${coordinates} when the chance that rain starts within about ${leadMin} minutes is at least ${onsetPct}%${postPct > 0 ? `, and the chance of rain is at least ${postPct}%` : ''}.`
+		},
+		about: {
+			how: {
+				4: 'Finally we adjust the probability to what the radar usually shows afterwards, so “70%” is meant to be worth 70%.'
+			},
+			limits: {
+				0: 'The radar sees rain up in the air, not rain on the ground. Some of the rain it sees never lands. So we can report rain without you feeling a drop, and in our numbers it still counts as rain. The strength we show is also more often too high than too low.'
+			},
+			qualityBody:
+				'When we say 70%, it should rain about 7 times out of 10. We keep an eye on that by comparing the forecasts with what the radar saw afterwards.'
+		},
+		quality: {
+			lead: 'Here we compare what we said with what the radar saw afterwards. When this page says rain, it means rain on the radar.',
+			headline: {
+				reliabilityTitle: 'Do the percentages hold?',
+				reliabilityRadar: (said: string, radar: string) =>
+					`When we say ${said}, the radar sees rain ${radar} of the time.`,
+				reliabilityLead: (lead: number, n: string) =>
+					`Rain within ${lead} minutes · ${n} forecasts.`,
+				warningsLate: (
+					total: string,
+					days: number,
+					hits: string,
+					falseAlarms: string,
+					minutes: string
+				) =>
+					`Of ${total} notifications over ${days} days, ${hits} were right and ${falseAlarms} were wrong. The rain typically came ${minutes} min earlier than we said.`,
+				warningsEarly: (
+					total: string,
+					days: number,
+					hits: string,
+					falseAlarms: string,
+					minutes: string
+				) =>
+					`Of ${total} notifications over ${days} days, ${hits} were right and ${falseAlarms} were wrong. The rain typically came ${minutes} min later than we said.`,
+				warningsOnTime: (total: string, days: number, hits: string, falseAlarms: string) =>
+					`Of ${total} notifications over ${days} days, ${hits} were right and ${falseAlarms} were wrong. The rain typically came when we said.`,
+				warningsRates: (pod: string, far: string, stations: string) =>
+					`When it started to rain, we had sent a notification ${pod} of the time. ${far} of the notifications were wrong. Measured at ${stations} places.`,
+				marginBeats: (horizon: number, points: string) =>
+					`${horizon} minutes ahead we do better than if we assumed the rain stayed where it is: ${points} points more on a scale to 100.`,
+				marginBehind: (horizon: number, points: string) =>
+					`${horizon} minutes ahead we do worse than if we assumed the rain stayed where it is: ${points} points less on a scale to 100.`,
+				marginTied: (horizon: number) =>
+					`${horizon} minutes ahead we do just as well as if we assumed the rain stayed where it is.`,
+				marginDetail: (advection: string, persistence: string, frames: string) =>
+					`${advection} against ${persistence}, where 1 is perfect · measured on ${frames} radar images.`
+			},
+			reliability: {
+				intro: 'Each dot gathers the times we said about the same thing. Further right means we said a higher percentage. Further up means the radar saw rain more often. On the dashed line the numbers hold. Below it we promised too much, above it too little.',
+				radar: 'What the radar saw',
+				perfect: 'The numbers hold here',
+				axisX: 'What we said',
+				axisY: 'The radar saw rain',
+				tableCaption: (lead: number) => `What we said and what the radar saw: ${lead} minutes ahead`,
+				colBin: 'We said',
+				colRadar: 'The radar saw rain',
+				colRadarN: 'Forecasts',
+				none: 'This has not been measured yet.'
+			},
+			stations: {
+				title: 'Place by place',
+				intro: 'Each dot is a place where we keep an eye on the notifications. The colour shows how often we had sent one when it started to rain. Where there are too few notifications, the dot is a ring, and the colour shows how well the percentages held instead.',
+				mapLabel: 'Map of Denmark with the places we measure at',
+				legendTitle: (national: string) =>
+					`How often we had warned about the rain (whole country: ${national})`,
+				legendTitleAbsolute: 'How often we had warned about the rain',
+				legendNote:
+					'The colours compare each place with the whole country. A place below it is not a place where the notifications do not work.',
+				legendUnknown: 'too little to go on',
+				legendBrier: 'Ring: too few notifications. The colour shows how well the percentages held.',
+				hint: 'Point at a dot to see the numbers for that place. They are in the list below as well.',
+				stationLabel: (name: string, _kind: string) => `${name}`,
+				stationPod: (pod: string) => `rain we had warned about: ${pod}`,
+				stationFar: (far: string) => `wrong notifications: ${far}`,
+				stationBrier: (brier: string) => `error in the percentages: ${brier} (0 is best)`,
+				stationEvents: (events: string, warnings: string) =>
+					`${events} forecasts, ${warnings} notifications`,
+				stationNoScore: 'too few notifications for a number',
+				none: 'There are no places to show yet.'
+			},
+			rainingNow: {
+				sentence: (agreement: string, pod: string, far: string) =>
+					`The radar image is always a little old, so we work out whether it is raining right now. When the image for that moment arrived, it agreed ${agreement} of the time. When the image showed rain, we had said so ${pod} of the time. When we said rain, the image showed none ${far} of the time.`,
+				comparison: (observation: string) =>
+					`Had we just used the newest image we had, it would have agreed ${observation} of the time.`,
+				detail: (slots: string) => `Compared ${slots} times.`
+			},
+			events: {
+				intro: 'The newest notifications, and what the radar saw afterwards.',
+				colStation: 'Place',
+				noRain: 'no rain in time'
+			},
+			thresholds: {
+				intro: (_leadMin: number) =>
+					'We have replayed months of stored forecasts with many different limits and compared each replay with the rain on the radar. We use the limits that gave the most right notifications without sending too many.',
+				introNoLead:
+					'We have replayed months of stored forecasts with many different limits and compared each replay with the rain on the radar. We use the limits that gave the most right notifications without sending too many.',
+				fittedAt: (when: string) => `The limits are from ${when}.`,
+				fallbackNote: (pct: number) => `Where there is too little to go on, we notify at ${pct}%.`,
+				none: 'The limits have not been set yet.',
+				colPrecision: 'Right notifications',
+				colRecall: 'Rain we had warned about',
+				colWarnings: 'Notifications',
+				insufficient: 'Too little to go on. We use the default limit.'
+			},
+			methods: {
+				radarTitle: 'The radar sees rain in the air',
+				radarBody:
+					'The radar covers the whole country, but it sees rain up in the air, not rain on the ground. Some of the rain never lands, and buildings and wind turbines can look like rain. So a notification can be right on this page without you feeling a drop.',
+				subscriberRuleValue: (
+					threshold: string,
+					lead: number,
+					persistence: number,
+					rearm: number
+				) =>
+					`When the chance of rain within ${lead} minutes is at least ${threshold}${persistence > 1 ? ` ${persistence} times in a row` : ''}. It takes at least ${rearm} minutes before you can get a new one.`,
+				subscriberRuleOnsetValue: (
+					onset: string,
+					post: string | null,
+					lead: number,
+					persistence: number,
+					rearm: number
+				) =>
+					`When the chance that rain starts within about ${lead} minutes is at least ${onset}${post ? `, and the chance of rain is at least ${post}` : ''}${persistence > 1 ? `, ${persistence} times in a row` : ''}. It takes at least ${rearm} minutes before you can get a new one.`,
+				leadErrorNote:
+					'“Late” in the table means the rain came before we said it would. “Early” means it came after.',
+				radarWindow: (from: string, to: string, events: string, points: string) =>
+					`The percentages: ${from}–${to}, ${points} forecasts. It started to rain ${events} times.`
+			}
+		}
 	}
 };

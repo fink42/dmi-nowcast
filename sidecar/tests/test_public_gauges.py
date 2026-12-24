@@ -736,7 +736,7 @@ class TestAPublicCycleFillsTheBlock:
                 grid_features=_ng_grid_features(catalogue),
                 points=point_products,
                 products=products,
-                observed_grid=None,
+                native=native,
                 radar_ts_utc=RADAR_TS,
                 generated_at_utc=GENERATED_AT,
                 frame_age_min=14.0,

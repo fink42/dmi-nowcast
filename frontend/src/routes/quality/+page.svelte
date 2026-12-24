@@ -5,7 +5,12 @@
 	 *
 	 * Three rules run through it:
 	 *
-	 *  - **Two truths, always labelled.** The radar sees the whole country but
+	 *  - **The page follows the report's `truth`.** `gauge` is the page
+	 *    described here. With `radar` the radar is the only truth, every text
+	 *    comes from the catalog's `radarTruth` wording, what "rain" and
+	 *    "right" mean is said once under the methods, and the gauges have one
+	 *    line under the cards.
+	 *  - **Two truths, always labelled** (`gauge`). The radar sees the whole country but
 	 *    is blind to its own biases; the gauges are the ground but are a
 	 *    hundred points on a 10-minute clock. Every number says which one it
 	 *    was measured against.
@@ -17,7 +22,7 @@
 	 *    bottom, where the reader who got that far wants them.
 	 */
 	import { onMount } from 'svelte';
-	import { locale, t } from '$lib/i18n';
+	import { forTruth, locale, t } from '$lib/i18n';
 	import { DMI_OPEN_DATA_URL } from '$lib/links';
 	import SiteFooter from '$lib/components/SiteFooter.svelte';
 	import QualityDiagram from '$lib/components/QualityDiagram.svelte';
@@ -29,6 +34,7 @@
 		countText,
 		decimalText,
 		freshnessLine,
+		gaugeCheckLine,
 		marginCard,
 		rainingNowLines,
 		reliabilityCard,
@@ -57,41 +63,49 @@
 		return () => abort.abort();
 	});
 
+	const radarOnly = $derived(report?.truth === 'radar');
+	/** The catalog in the wording of the report's truth. */
+	const c = $derived(forTruth(t(), report?.truth ?? 'gauge'));
+
 	const cards = $derived(
 		report
 			? [
 					{
-						title: t().quality.headline.reliabilityTitle,
-						card: reliabilityCard(t(), locale(), report.headline.reliability)
+						title: c.quality.headline.reliabilityTitle,
+						card: reliabilityCard(c, locale(), report.headline.reliability)
 					},
 					{
-						title: t().quality.headline.warningsTitle,
-						card: warningsCard(t(), locale(), report.headline.warnings)
+						title: c.quality.headline.warningsTitle,
+						card: warningsCard(c, locale(), report.headline.warnings)
 					},
 					{
-						title: t().quality.headline.marginTitle,
-						card: marginCard(t(), locale(), report.headline.persistence_margin)
+						title: c.quality.headline.marginTitle,
+						card: marginCard(c, locale(), report.headline.persistence_margin)
 					}
 				]
 			: []
 	);
 
-	const rainingNow = $derived(report ? rainingNowLines(t(), locale(), report.raining_now) : null);
-	const rows = $derived(report ? eventRows(t(), locale(), report.events) : []);
+	const rainingNow = $derived(report ? rainingNowLines(c, locale(), report.raining_now) : null);
+	const rows = $derived(report ? eventRows(c, locale(), report.events) : []);
 	const methods = $derived(report?.methods ?? null);
 	const windows = $derived(report?.windows ?? null);
 	const thresholds = $derived(report?.thresholds ?? null);
-	const thresholdTable = $derived(report ? thresholdRows(t(), locale(), thresholds) : []);
+	const gaugeLine = $derived(report ? gaugeCheckLine(c, locale(), report.gauge_check) : null);
+	const thresholdTable = $derived(report ? thresholdRows(c, locale(), thresholds) : []);
 </script>
 
 <article class="prose">
-	<h1>{t().quality.title}</h1>
-	<p class="lead">{t().quality.lead}</p>
+	<h1>{c.quality.title}</h1>
+	<!-- Which wording is right is not known until the report is here. -->
+	{#if status !== 'loading'}
+		<p class="lead">{c.quality.lead}</p>
+	{/if}
 
 	{#if status === 'loading'}
-		<p class="quiet">{t().quality.loading}</p>
+		<p class="quiet">{c.quality.loading}</p>
 	{:else if status === 'error' || !report}
-		<p class="quiet">{t().quality.error}</p>
+		<p class="quiet">{c.quality.error}</p>
 	{:else}
 		<section class="cards">
 			{#each cards as entry (entry.title)}
@@ -107,46 +121,48 @@
 					{/if}
 				</div>
 			{/each}
+			{#if gaugeLine}<p class="detail">{gaugeLine}</p>{/if}
 		</section>
 
-		<h2>{t().quality.reliability.title}</h2>
+		<h2>{c.quality.reliability.title}</h2>
 		{#if report.reliability.radar || report.reliability.gauge}
-			<QualityDiagram reliability={report.reliability} />
+			<QualityDiagram reliability={report.reliability} truth={report.truth} />
 		{:else}
-			<p class="quiet">{t().quality.reliability.none}</p>
+			<p class="quiet">{c.quality.reliability.none}</p>
 		{/if}
 
-		<h2>{t().quality.stations.title}</h2>
+		<h2>{c.quality.stations.title}</h2>
 		{#if report.stations}
 			<QualityStationMap
 				stations={report.stations}
 				reference={report.headline.warnings?.pod ?? null}
+				truth={report.truth}
 			/>
 		{:else}
-			<p class="quiet">{t().quality.stations.none}</p>
+			<p class="quiet">{c.quality.stations.none}</p>
 		{/if}
 
-		<h2>{t().quality.rainingNow.title}</h2>
+		<h2>{c.quality.rainingNow.title}</h2>
 		{#if rainingNow}
 			<p>{rainingNow.sentence}</p>
 			<p>{rainingNow.comparison}</p>
 			<p class="detail">{rainingNow.detail}</p>
 		{:else}
-			<p class="quiet">{t().quality.rainingNow.none}</p>
+			<p class="quiet">{c.quality.rainingNow.none}</p>
 		{/if}
 
-		<h2>{t().quality.events.title}</h2>
+		<h2>{c.quality.events.title}</h2>
 		{#if rows.length > 0}
-			<p>{t().quality.events.intro}</p>
+			<p>{c.quality.events.intro}</p>
 			<div class="scroll">
 				<table class="events">
 					<thead>
 						<tr>
-							<th scope="col">{t().quality.events.colStation}</th>
-							<th scope="col">{t().quality.events.colWarned}</th>
-							<th scope="col">{t().quality.events.colSaid}</th>
-							<th scope="col">{t().quality.events.colHappened}</th>
-							<th scope="col">{t().quality.events.colError}</th>
+							<th scope="col">{c.quality.events.colStation}</th>
+							<th scope="col">{c.quality.events.colWarned}</th>
+							<th scope="col">{c.quality.events.colSaid}</th>
+							<th scope="col">{c.quality.events.colHappened}</th>
+							<th scope="col">{c.quality.events.colError}</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -156,29 +172,29 @@
 								<td>{row.warnedAt}</td>
 								<td>{row.said}</td>
 								<td>{row.happened}</td>
-								<td>{row.error ?? t().quality.events.empty}</td>
+								<td>{row.error ?? c.quality.events.empty}</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
 			</div>
 		{:else}
-			<p class="quiet">{t().quality.events.none}</p>
+			<p class="quiet">{c.quality.events.none}</p>
 		{/if}
 
-		<h2>{t().quality.thresholds.title}</h2>
+		<h2>{c.quality.thresholds.title}</h2>
 		{#if thresholdTable.length > 0}
-			<p>{thresholdIntro(t(), thresholds)}</p>
+			<p>{thresholdIntro(c, thresholds)}</p>
 			<div class="scroll">
 				<table class="thresholds">
 					<thead>
 						<tr>
-							<th scope="col">{t().quality.thresholds.colHorizon}</th>
-							<th scope="col">{t().quality.thresholds.colThreshold}</th>
-							<th scope="col">{t().quality.thresholds.colPrecision}</th>
-							<th scope="col">{t().quality.thresholds.colRecall}</th>
-							<th scope="col">{t().quality.thresholds.colF1}</th>
-							<th scope="col">{t().quality.thresholds.colWarnings}</th>
+							<th scope="col">{c.quality.thresholds.colHorizon}</th>
+							<th scope="col">{c.quality.thresholds.colThreshold}</th>
+							<th scope="col">{c.quality.thresholds.colPrecision}</th>
+							<th scope="col">{c.quality.thresholds.colRecall}</th>
+							{#if !radarOnly}<th scope="col">{c.quality.thresholds.colF1}</th>{/if}
+							<th scope="col">{c.quality.thresholds.colWarnings}</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -188,12 +204,12 @@
 								<td>{row.threshold}</td>
 								<td>{row.precision}</td>
 								<td>{row.recall}</td>
-								<td>{row.f1}</td>
+								{#if !radarOnly}<td>{row.f1}</td>{/if}
 								<td>{row.warnings}</td>
 							</tr>
 							{#if row.note}
 								<tr class="note">
-									<td colspan="6">{row.note}</td>
+									<td colspan={radarOnly ? 5 : 6}>{row.note}</td>
 								</tr>
 							{/if}
 						{/each}
@@ -201,72 +217,95 @@
 				</table>
 			</div>
 			<p class="detail">
-				{t().quality.thresholds.fallbackNote(thresholds!.fallback_threshold_pct)}
+				{c.quality.thresholds.fallbackNote(thresholds!.fallback_threshold_pct)}
 				{#if thresholds?.fitted_at_utc}
-					{t().quality.thresholds.fittedAt(localDate(thresholds.fitted_at_utc, locale()))}
+					{c.quality.thresholds.fittedAt(localDate(thresholds.fitted_at_utc, locale()))}
 				{/if}
 			</p>
 		{:else}
-			<p class="quiet">{t().quality.thresholds.none}</p>
+			<p class="quiet">{c.quality.thresholds.none}</p>
 		{/if}
 
-		<h2>{t().quality.methods.title}</h2>
-		<h3>{t().quality.methods.radarTitle}</h3>
-		<p>{t().quality.methods.radarBody}</p>
-		<h3>{t().quality.methods.gaugeTitle}</h3>
-		<p>{t().quality.methods.gaugeBody}</p>
+		<h2>{c.quality.methods.title}</h2>
+		{#if radarOnly && methods?.radar_rule}
+			{@const rule = methods.radar_rule}
+			{@const lead = methods.subscriber_rule.lead_min}
+			<h3>{c.quality.definitions.title}</h3>
+			<ul>
+				<li>
+					{c.quality.definitions.rain(
+						decimalText(rule.wet_mm_h, locale(), 1),
+						countText(rule.radius_km, locale())
+					)}
+				</li>
+				<li>{c.quality.definitions.start(rule.dry_min)}</li>
+				<li>{c.quality.definitions.right(lead, rule.tolerance_min, rule.frame_min)}</li>
+				<li>{c.quality.definitions.caught(lead, rule.tolerance_min)}</li>
+				<li>{c.quality.definitions.missing}</li>
+			</ul>
+		{/if}
+		<h3>{c.quality.methods.radarTitle}</h3>
+		<p>{c.quality.methods.radarBody}</p>
+		{#if !radarOnly}
+			<h3>{c.quality.methods.gaugeTitle}</h3>
+			<p>{c.quality.methods.gaugeBody}</p>
+		{/if}
 
 		{#if methods}
-			<h3>{t().quality.methods.rulesTitle}</h3>
+			<h3>{c.quality.methods.rulesTitle}</h3>
 			<dl>
-				<dt>{t().quality.methods.wetRule}</dt>
-				<dd>{methods.gauge_wet_rule}</dd>
-				<dt>{t().quality.methods.onsetRule}</dt>
-				<dd>{methods.onset_rule}</dd>
-				<dt>{t().quality.methods.threshold}</dt>
-				<dd>{t().quality.methods.thresholdValue(decimalText(methods.threshold_mm_h, locale(), 1))}</dd>
-				<dt>{t().quality.methods.frameAge}</dt>
+				{#if !radarOnly}
+					<dt>{c.quality.methods.wetRule}</dt>
+					<dd>{methods.gauge_wet_rule}</dd>
+					<dt>{c.quality.methods.onsetRule}</dt>
+					<dd>{methods.onset_rule}</dd>
+					<dt>{c.quality.methods.threshold}</dt>
+					<dd>{c.quality.methods.thresholdValue(decimalText(methods.threshold_mm_h, locale(), 1))}</dd>
+				{/if}
+				<dt>{c.quality.methods.frameAge}</dt>
 				<dd>
-					{t().quality.methods.frameAgeValue(
+					{c.quality.methods.frameAgeValue(
 						countText(methods.frame_age_range_min[0], locale()),
 						countText(methods.frame_age_range_min[1], locale())
 					)}
 				</dd>
-				<dt>{t().quality.methods.subscriberRule}</dt>
+				<dt>{c.quality.methods.subscriberRule}</dt>
 				<dd>
 					{#if methods.subscriber_rule.onset_threshold_pct !== undefined}
-						{t().quality.methods.subscriberRuleOnsetValue(
-							t().quality.percent(methods.subscriber_rule.onset_threshold_pct),
+						{c.quality.methods.subscriberRuleOnsetValue(
+							c.quality.percent(methods.subscriber_rule.onset_threshold_pct),
 							(methods.subscriber_rule.post_threshold_pct ?? 0) > 0
-								? t().quality.percent(methods.subscriber_rule.post_threshold_pct ?? 0)
+								? c.quality.percent(methods.subscriber_rule.post_threshold_pct ?? 0)
 								: null,
 							methods.subscriber_rule.lead_min,
 							methods.subscriber_rule.persistence_obs,
 							methods.subscriber_rule.rearm_after_min
 						)}
 					{:else}
-						{t().quality.methods.subscriberRuleValue(
-							t().quality.percent(methods.subscriber_rule.threshold_pct),
+						{c.quality.methods.subscriberRuleValue(
+							c.quality.percent(methods.subscriber_rule.threshold_pct),
 							methods.subscriber_rule.lead_min,
 							methods.subscriber_rule.persistence_obs,
 							methods.subscriber_rule.rearm_after_min
 						)}
 					{/if}
 				</dd>
-				<dt>{t().quality.methods.sourceRadar}</dt>
+				<dt>{c.quality.methods.sourceRadar}</dt>
 				<dd>{methods.sources.radar}</dd>
-				<dt>{t().quality.methods.sourceGauges}</dt>
-				<dd>{methods.sources.gauges}</dd>
+				{#if !radarOnly}
+					<dt>{c.quality.methods.sourceGauges}</dt>
+					<dd>{methods.sources.gauges}</dd>
+				{/if}
 			</dl>
 		{/if}
-		<p class="detail">{t().quality.methods.leadErrorNote}</p>
+		<p class="detail">{c.quality.methods.leadErrorNote}</p>
 
 		{#if windows && (windows.radar || windows.gauge || windows.live)}
-			<h3>{t().quality.methods.windowsTitle}</h3>
+			<h3>{c.quality.methods.windowsTitle}</h3>
 			<ul>
 				{#if windows.radar}
 					<li>
-						{t().quality.methods.radarWindow(
+						{c.quality.methods.radarWindow(
 							localDate(windows.radar.from, locale()),
 							localDate(windows.radar.to, locale()),
 							countText(windows.radar.events, locale()),
@@ -276,7 +315,7 @@
 				{/if}
 				{#if windows.gauge}
 					<li>
-						{t().quality.methods.gaugeWindow(
+						{c.quality.methods.gaugeWindow(
 							localDate(windows.gauge.from, locale()),
 							localDate(windows.gauge.to, locale()),
 							countText(windows.gauge.events, locale()),
@@ -286,7 +325,7 @@
 				{/if}
 				{#if windows.live}
 					<li>
-						{t().quality.methods.liveWindow(
+						{c.quality.methods.liveWindow(
 							windows.live.days,
 							localDate(windows.live.from, locale()),
 							localDate(windows.live.to, locale())
@@ -297,11 +336,11 @@
 		{/if}
 
 		<p>
-			{t().quality.methods.cadence}
-			{freshnessLine(t(), locale(), report)}
+			{c.quality.methods.cadence}
+			{freshnessLine(c, locale(), report)}
 		</p>
 		<p>
-			{t().quality.methods.attribution}
+			{c.quality.methods.attribution}
 			<a href={DMI_OPEN_DATA_URL} target="_blank" rel="noreferrer">{t().data.radarLink}</a>
 		</p>
 	{/if}

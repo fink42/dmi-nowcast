@@ -854,9 +854,16 @@ def test_cycle_publishes_the_observed_rain_grid(
     assert observed.shape == latest.products.eta_min.shape
     assert observed.dtype == np.float32
     # The newest synthetic frame is a uniform 31 dBZ → ~3 mm/h everywhere
-    # (Marshall-Palmer, zr_a=200, zr_b=1.6), so the block p90 is that too.
+    # (Marshall-Palmer, zr_a=200, zr_b=1.6), so the disc p90 is that too.
     assert float(np.nanmin(observed)) == pytest.approx(3.0, abs=0.2)
     assert float(np.nanmax(observed)) == pytest.approx(3.0, abs=0.2)
+    # The native field and its pixel size ride along, for every reader that
+    # knows the exact place.
+    assert latest.rain_mm_h.shape == (
+        observed.shape[0] * latest.products.downsample_factor,
+        observed.shape[1] * latest.products.downsample_factor,
+    )
+    assert latest.pixel_km == pytest.approx(0.5)
 
 
 def test_cycle_publishes_the_deterministic_forecast_series(

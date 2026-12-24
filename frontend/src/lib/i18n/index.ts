@@ -6,4 +6,5 @@
 export { da } from './da';
 export { en } from './en';
 export { catalogs, initLocale, locale, setLocale, t } from './state.svelte';
+export { forTruth, parseTruth, type Truth } from './truth';
 export { DEFAULT_LOCALE, isLocale, LOCALES, type Catalog, type Locale } from './types';

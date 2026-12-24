@@ -168,11 +168,15 @@ class ServedModel:
     protocol: str
     #: The fit target (S11): the nightly refit only ever produces ``wet``.
     target: str = pp.TARGET_WET
+    #: What it was fitted against: the nightly refit only knows the gauges.
+    truth: str = pp.TRUTH_GAUGE
 
     def describe(self) -> str:
         text = f"kind={self.kind} design={self.design} protocol={self.protocol}"
         if self.target != pp.TARGET_WET:
             text += f" target={self.target}"
+        if self.truth != pp.TRUTH_GAUGE:
+            text += f" truth={self.truth}"
         return text
 
 
@@ -210,6 +214,7 @@ def describe_served_model(path: Path) -> ServedModel | None:
         design=str(version or pp.DESIGN_V1),
         protocol=str(protocol or NIGHTLY_PROTOCOL),
         target=str(target or pp.TARGET_WET),
+        truth=pp.truth_kind(raw.get("truth")),
     )
 
 
@@ -232,7 +237,8 @@ def refit_skip_reason(
     the three things the document states about itself — its kind, its
     design version, and the protocol it was fitted under — plus the flat
     rule that a tree model never comes from here at all (the image has no
-    LightGBM; see :mod:`dmi_nowcast_core.postprocess_trees`).
+    LightGBM; see :mod:`dmi_nowcast_core.postprocess_trees`). A model
+    fitted against anything but the gauges never does either.
 
     ``hold`` is the manual override, for a model this cannot tell apart
     from a nightly one but which the operator installed deliberately.
@@ -258,6 +264,7 @@ def refit_skip_reason(
     reproducible = (
         # S11: an onset-target model is never the nightly fit's output.
         served.target == pp.TARGET_WET
+        and served.truth == pp.TRUTH_GAUGE
         and not pp.is_tree_kind(served.kind)
         and served.protocol == configured.protocol
         and served.design == configured.design

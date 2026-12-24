@@ -11,7 +11,7 @@
 	 * without giving up the point, which is what the × does.
 	 */
 	import { base } from '$app/paths';
-	import { t, locale } from '$lib/i18n';
+	import { forTruth, t, locale } from '$lib/i18n';
 	import {
 		arrivalClock,
 		clockTime,
@@ -91,10 +91,12 @@
 	 */
 	const pending = $derived(point?.probabilitiesPending ?? false);
 	/**
-	 * What to show per lead, and which of the two it is. `p_post` where the
-	 * gauge-trained model spoke, the curve-calibrated value where it did not.
+	 * What to show per lead, and which of the two it is: the model's
+	 * `p_post`, or the curve where the model said nothing at all.
 	 */
 	const served = $derived(forecast ? servedProbabilities(forecast) : null);
+	/** The wording follows what the served model was fitted against. */
+	const c = $derived(forTruth(t(), forecast?.servedTruth ?? 'gauge'));
 	const highlight = $derived(!pending && forecast ? probabilityWithin(forecast, 20) : null);
 	const bars = $derived(pending ? [] : (served?.leads.filter((l) => l.pRain !== null) ?? []));
 	const maxP = $derived(Math.max(0.05, ...bars.map((b) => b.pRain ?? 0)));
@@ -220,9 +222,9 @@
 						<p class="axis">{t().panel.leadAxis}</p>
 						<!-- Whose calibration these numbers carry. Shown only when
 						     the model actually answered for this point: a panel
-						     falling back to the curve must not claim the gauges. -->
+						     falling back to the curve must not claim the model's. -->
 						{#if served?.source === 'postprocess'}
-							<p class="muted note">{t().panel.gaugeCalibratedNote}</p>
+							<p class="muted note">{c.panel.gaugeCalibratedNote}</p>
 						{/if}
 					{/if}
 
@@ -313,11 +315,11 @@
 							href={`${base}/quality/`}
 							title={`${
 								forecast.calibrated
-									? t().panel.calibratedTooltip
-									: t().panel.uncalibratedTooltip
+									? c.panel.calibratedTooltip
+									: c.panel.uncalibratedTooltip
 							} ${t().panel.calibratedMore}`}
 						>
-							{forecast.calibrated ? t().panel.calibratedBadge : t().panel.uncalibratedBadge}
+							{forecast.calibrated ? c.panel.calibratedBadge : c.panel.uncalibratedBadge}
 						</a>
 						<span class="source"
 							>{forecast.source === 'client' ? t().panel.sourceLocal : t().panel.sourceServer}</span

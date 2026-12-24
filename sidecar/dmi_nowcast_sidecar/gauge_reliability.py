@@ -75,6 +75,17 @@ the same three things: ``reliability.gauge``, ``windows.gauge`` and the
 per-station ``brier_gauge`` behind the station map's colours. A run that
 cannot be scored at all returns ``None``, and the builder falls back to
 the corpus fit rather than nulling the section.
+
+Against the radar
+-----------------
+
+With :attr:`GaugeReliabilityOptions.truth` set to ``"radar"`` (the served
+models were fitted on the radar) the same rows and the same probability
+are scored against rain on the radar over the same places,
+:mod:`dmi_nowcast_core.radar_truth`, read back from the rows' own
+``observed_mm_h``. No gauge is read. The horizons are then the model's
+own, 10 minutes included, and a stored probability counts only when the
+row names the served model.
 """
 from __future__ import annotations
 
@@ -87,6 +98,8 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from dmi_nowcast_core import postprocess as core_postprocess
+from dmi_nowcast_core.quality_report import TRUTH_GAUGE, TRUTH_RADAR
+from dmi_nowcast_core.radar_truth import radar_series
 from dmi_nowcast_core.warning_score import (
     DEFAULT_DRY_MIN,
     DEFAULT_MIN_KNOWN_SLOTS,
@@ -94,6 +107,8 @@ from dmi_nowcast_core.warning_score import (
     DEFAULT_PRODUCT_LEADS_MIN,
     p_rain_column,
 )
+
+from .served_models import MODEL_WET_COLUMN, drop_other_models
 
 #: Ten fixed-width bins, the convention shared by ``quality_report``,
 #: ``benchmark.reliability_bins`` and ``sql/reliability_pooled.sql``.
@@ -122,6 +137,9 @@ MODE_CURVE = "served"
 #: The per-row provenance column the filler marks (see ``ProbabilityFiller.
 #: mark_column``); carried through the read, never published.
 _COMPUTED_MARK = "__computed_here"
+
+#: The radar's own reading at the place, which a radar truth is read from.
+_OBSERVED = "observed_mm_h"
 
 
 @dataclass(frozen=True)
@@ -172,6 +190,9 @@ class GaugeReliabilityOptions:
     l2: float = 1.0
     #: Stations to restrict to; ``None`` scores every station in the rows.
     stations: Sequence[str] | None = None
+    #: ``"gauge"`` or ``"radar"``: what the probability is held against.
+    #: Follows the served models; the job sets it from their header.
+    truth: str = TRUTH_GAUGE
     #: Per-lead Brier for the station map (``reliability.gauge`` feeds the
     #: same map today, through ``per_point_brier``).
     per_point: bool = True
@@ -229,8 +250,30 @@ def _filler(
         tuple(sorted({int(lead) for lead in options.leads})),
         tuple(int(lead) for lead in options.design_leads),
         column_for,
+        # A row without a probability still says what the radar saw, and
+        # a frame dropped here would be a hole in the radar's own record.
+        drop_unfilled=options.truth != TRUTH_RADAR,
         mark_column=_COMPUTED_MARK,
     )
+
+
+def _with_model_leads(options: GaugeReliabilityOptions) -> GaugeReliabilityOptions:
+    """The options, with the served model's own horizons added.
+
+    Radar only: the panel then shows one model at every horizon it has,
+    and the page must be able to answer for each of those numbers.
+    """
+    import json
+    from dataclasses import replace
+
+    if options.truth != TRUTH_RADAR or options.postprocess_model is None:
+        return options
+    try:
+        raw = json.loads(Path(options.postprocess_model).read_text("utf-8"))
+        own = {int(lead) for lead in raw["leads"]}
+    except Exception:  # noqa: BLE001 — ``_filler`` says why it is unreadable
+        return options
+    return replace(options, leads=tuple(sorted(own | set(options.leads))))
 
 
 def _oof_directories(
@@ -353,6 +396,26 @@ def _brier(prob: np.ndarray, outcome: np.ndarray) -> float | None:
     return score if math.isfinite(score) else None
 
 
+def _gauge_grid(
+    options: GaugeReliabilityOptions, rows: dict, window: Any,
+    log: Callable[[str], None] | None,
+) -> tuple[Any, list[str]]:
+    """The gauge outcome grid and its stations; recodes ``rows`` onto them."""
+    from .decision_rows import build_gauge_grid, recode_stations
+
+    grid, _dead, scored = build_gauge_grid(
+        Path(options.corpus_dir),
+        sorted(set(rows["stations"])),
+        window,
+        dry_min=int(options.dry_min),
+        onset_min_mm=float(options.onset_min_mm),
+        min_known_slots=int(options.min_known_slots),
+        log=log,
+    )
+    recode_stations(rows, scored)
+    return grid, list(scored)
+
+
 def gauge_reliability_from_decisions(
     options: GaugeReliabilityOptions, *, log: Callable[[str], None] | None = None,
 ) -> dict | None:
@@ -372,17 +435,14 @@ def gauge_reliability_from_decisions(
     if it is silent about why — so failures log and fall back rather than
     propagating.
     """
-    from .decision_rows import (
-        build_gauge_grid,
-        decision_window,
-        load_probabilities,
-        recode_stations,
-    )
+    from .decision_rows import decision_window, load_probabilities
     from .threshold_sweep import SweepError
 
+    by_radar = options.truth == TRUTH_RADAR
+    options = _with_model_leads(options)
     dirs = [Path(d) for d in options.decisions_dirs]
     leads = tuple(sorted({int(lead) for lead in options.leads}))
-    if not dirs or not leads or options.corpus_dir is None:
+    if not dirs or not leads or (options.corpus_dir is None and not by_radar):
         return None
     column_for = _column_for(options.probability_column)
     # The served curve column travels alongside as an extra, so the
@@ -402,15 +462,29 @@ def gauge_reliability_from_decisions(
         else list(filler.source_columns)
     )
     carried = sorted(set(baseline_names.values()))
+    if by_radar:
+        carried.append(_OBSERVED)
+    derive = filler
     if filler is not None:
         carried.append(_COMPUTED_MARK)
+        if filler.model is not None:
+            feature_columns.append(MODEL_WET_COLUMN)
+            served_id = str(filler.model.fitted_at_utc) or None
+
+            def derive(table: Any) -> Any:
+                # Another model's number is not the served one: it goes
+                # before the filler asks whether the row carries any.
+                return filler(drop_other_models(
+                    table, [column_for(lead) for lead in leads],
+                    MODEL_WET_COLUMN, served_id, options.truth,
+                ))
     try:
         rows = load_probabilities(
             dirs, leads,
             stations=options.stations,
             column_for=column_for,
             extra_columns=carried,
-            derive=filler,
+            derive=derive,
             derive_columns=feature_columns,
             tag_directory=True,
             log=log,
@@ -434,36 +508,38 @@ def gauge_reliability_from_decisions(
             f"{filler.counts['dropped']} row(s) excluded (no value)"
         )
 
+    series = None
+    station_ids = list(rows["stations"])
     try:
         window = decision_window(rows["t"])
-        grid, _dead, scored = build_gauge_grid(
-            Path(options.corpus_dir),
-            sorted(set(rows["stations"])),
-            window,
-            dry_min=int(options.dry_min),
-            onset_min_mm=float(options.onset_min_mm),
-            min_known_slots=int(options.min_known_slots),
-            log=log,
-        )
-        recode_stations(rows, scored)
+        if by_radar:
+            series = radar_series(
+                np.asarray(station_ids, dtype=str)[rows["station"]],
+                rows["radar_ts"], rows["extra"][_OBSERVED],
+            )
+            radar_index = series.station_index(station_ids)[rows["station"]]
+        else:
+            grid, station_ids = _gauge_grid(options, rows, window, log)
     except SweepError as exc:
         if log:
             log(f"gauge reliability: no gauge truth to score against ({exc})")
         return None
     except Exception as exc:  # noqa: BLE001 — see above.
         if log:
-            log(f"gauge reliability: building the gauge grid failed: {exc}")
+            log(f"gauge reliability: building the truth failed: {exc}")
         return None
 
     dropped = rows.get("dropped")
-    station_ids = list(scored)
     t = rows["t"]
     station = rows["station"]
 
     # The gauge outcome per lead, once.
     outcomes: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for lead in leads:
-        outcome, usable = grid.outcome(t, station, lead)
+        outcome, usable = (
+            grid.outcome(t, station, lead) if series is None
+            else series.wet_outcome(radar_index, t, lead)
+        )
         if dropped is not None:
             usable = usable & ~dropped
         outcomes[int(lead)] = (outcome, usable)
@@ -576,6 +652,8 @@ def gauge_reliability_from_decisions(
             "events": int(np.unique(t).size),
             "rows": int(rows["rows"]),
             "points": len(station_ids),
+            # Radar truth only: rain starts on the radar in the window.
+            **({} if series is None else {"starts": int(series.starts.sum())}),
         },
         # The decision rows carry no frame age in this narrow read and no
         # rain threshold at all; both stay null so the methods block falls

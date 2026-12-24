@@ -72,7 +72,7 @@ from .eta_smoother import EtaSmoother
 from .gauge_history import GaugeCycleRead, build_gauge_history
 from .lightning_tracker import LightningTracker
 from .national_artifacts import write_national_artifacts
-from .national_sample import finite_or_none, product_pixel_of
+from .national_sample import finite_or_none, observed_at, product_pixel_of
 from .push.paths import resolved_onset_model_path, resolved_postprocess_path
 from .push.postprocess import (
     CyclePostprocess,
@@ -202,6 +202,8 @@ class PointPostprocess:
     p_post: dict[int, float | None]
     fitted_at_utc: str | None
     reused: bool
+    #: What the model was fitted against, ``"radar"`` or ``"gauge"``.
+    truth: str | None = None
 
     @property
     def active(self) -> bool:
@@ -263,6 +265,12 @@ class NationalSnapshot(tuple):
     ``generated_at_utc`` — the point series a "raining here now" readout
     must come from, since the observation is 14-24 min old.
 
+    ``rain_mm_h`` is the newest composite's NATIVE rain field and
+    ``pixel_km`` its pixel size: what "is it raining at this place" is read
+    from wherever the exact place is known
+    (:func:`~dmi_nowcast_sidecar.national_sample.sample_point`). Held by
+    reference and never written to — ~14 MB for the life of the snapshot.
+
     Swapped as one object so a reader on another thread can never see a
     products grid from one cycle paired with an observation from the next.
     """
@@ -274,12 +282,16 @@ class NationalSnapshot(tuple):
         observed_mm_h: np.ndarray | None = None,
         forecast_mm_h: dict[int, np.ndarray] | None = None,
         generated_at_utc: datetime | None = None,
+        rain_mm_h: np.ndarray | None = None,
+        pixel_km: float | None = None,
     ) -> "NationalSnapshot":
         self = super().__new__(cls, (products, radar_ts_utc))
         # tuple subclasses can't carry __slots__, so these land in __dict__.
         self.observed_mm_h = observed_mm_h
         self.forecast_mm_h = forecast_mm_h
         self.generated_at_utc = generated_at_utc
+        self.rain_mm_h = rain_mm_h
+        self.pixel_km = pixel_km
         return self
 
     @property
@@ -676,6 +688,7 @@ class CycleEngine:
                     },
                     fitted_at_utc=latest.fitted_at_utc,
                     reused=True,
+                    truth=latest.truth,
                 )
         context = self._postprocess_context
         geo = self._geo
@@ -692,14 +705,11 @@ class CycleEngine:
                 for lead, grid in context.raw_fraction_grids.items()
                 if grid.shape == products.eta_min.shape
             }
-            observed = getattr(snapshot, "observed_mm_h", None)
             shared = {
-                "observed_mm_h": (
-                    finite_or_none(observed[row, col])
-                    if observed is not None
-                    and observed.shape == products.eta_min.shape
-                    else None
-                ),
+                # The context's field is this frame's: checked above.
+                "observed_mm_h": observed_at(
+                    context.rain_mm_h, context.pixel_km, [idx],
+                )[0],
                 "eta_min": finite_or_none(products.eta_min[row, col]),
                 "intensity_mm_h": finite_or_none(
                     products.intensity_mm_h[row, col],
@@ -727,6 +737,7 @@ class CycleEngine:
             return None
         return PointPostprocess(
             p_post=scored, fitted_at_utc=table.fitted_at_utc, reused=False,
+            truth=table.truth_kind,
         )
 
     def add_point_source(self, name: str, provider: Any) -> None:
@@ -1465,6 +1476,7 @@ class CycleEngine:
                 observed_grid = observed_rain_grid(
                     rain_now,
                     downsample_factor=ensemble.national.downsample_factor,
+                    pixel_km=pixel_km,
                 )
             except Exception as exc:  # noqa: BLE001
                 _log.warning("observed_grid_failed", error=str(exc))
@@ -1489,7 +1501,9 @@ class CycleEngine:
                     if int(lead) != 0 and int(lead) in overlay_fields:
                         fields[int(lead)] = overlay_fields[int(lead)]
                 forecast_grids = {
-                    lead: observed_rain_grid(fld, downsample_factor=factor)
+                    lead: observed_rain_grid(
+                        fld, downsample_factor=factor, pixel_km=pixel_km,
+                    )
                     for lead, fld in sorted(fields.items())
                 }
             except Exception as exc:  # noqa: BLE001
@@ -1500,6 +1514,8 @@ class CycleEngine:
                 observed_grid,
                 forecast_grids,
                 generated_at_utc,
+                rain_mm_h=rain_now,
+                pixel_km=pixel_km,
             )
             # H-P: the served points' feature rows and post-processed
             # probabilities, published right beside the snapshot they were
@@ -1511,7 +1527,7 @@ class CycleEngine:
                 grid_features=pp_grid,
                 points=ensemble.points,
                 products=ensemble.national,
-                observed_grid=observed_grid,
+                native=pp_native,
                 radar_ts_utc=composite_now.timestamp_utc,
                 generated_at_utc=generated_at_utc,
                 frame_age_min=frame_age_min,
@@ -2033,7 +2049,7 @@ class CycleEngine:
         grid_features: dict[str, np.ndarray] | None,
         points: PointProducts | None,
         products: NationalProducts,
-        observed_grid: np.ndarray | None,
+        native: Sequence[Any],
         radar_ts_utc: datetime,
         generated_at_utc: datetime,
         frame_age_min: float,
@@ -2150,7 +2166,8 @@ class CycleEngine:
                         error=f"{type(exc).__name__}: {exc}",
                     )
             shared: list[dict[str, Any]] = []
-            for pixel in points.pixels:
+            observed = observed_at(rain_mm_h, pixel_km, native)
+            for index, pixel in enumerate(points.pixels):
                 if pixel is None:
                     shared.append(
                         {"observed_mm_h": None, "eta_min": None,
@@ -2158,14 +2175,8 @@ class CycleEngine:
                     )
                     continue
                 row, col = pixel
-                observed = None
-                if (
-                    observed_grid is not None
-                    and observed_grid.shape == products.eta_min.shape
-                ):
-                    observed = finite_or_none(observed_grid[row, col])
                 shared.append({
-                    "observed_mm_h": observed,
+                    "observed_mm_h": observed[index],
                     "eta_min": finite_or_none(products.eta_min[row, col]),
                     "intensity_mm_h": finite_or_none(
                         products.intensity_mm_h[row, col],

@@ -258,11 +258,30 @@ export const da = {
 	quality: {
 		title: 'Hvor gode er vi?',
 		description:
-			'Hvor gode nowcastet og regnvarslerne er, målt mod DMI’s radar og DMI’s regnmålere.',
+			'Hvor gode prognosen og regnvarslerne er, målt på det, der skete bagefter.',
 		lead: 'Tallene her er målt mod to sandheder, der ser hver sin ting: radaren, som dækker hele landet, og DMI’s regnmålere, som måler det, man mærker.',
 		loading: 'Henter tallene …',
 		error: 'Tallene kunne ikke hentes. Prøv igen om lidt.',
 		notMeasured: 'Ikke målt endnu.',
+		/** Kun når radaren er sandheden: den ene linje, regnmålerne har på siden. */
+		gaugeCheck: (confirmed: string, total: string, share: string) =>
+			`Regnmålere på jorden bekræftede ${confirmed} af ${total} varsler (${share}).`,
+		/**
+		 * Hvad “regn” og “rigtigt” betyder, når radaren er sandheden. Det ene
+		 * sted, det står; tallene kommer fra rapporten.
+		 */
+		definitions: {
+			title: 'Hvad er regn, og hvad er et rigtigt varsel?',
+			rain: (mmH: string, km: string) =>
+				`Det regner, når radaren viser mindst ${mmH} mm regn i timen inden for ${km} km af stedet.`,
+			start: (dryMin: number) =>
+				`Regnen begynder, når radaren viser regn efter mindst ${dryMin} minutter uden.`,
+			right: (leadMin: number, extraMin: number, frameMin: number) =>
+				`Et varsel er rigtigt, når regnen begynder inden for cirka ${leadMin} minutter. Vi lægger ${extraMin} minutter til, fordi der kun kommer et radarbillede hvert ${frameMin}. minut.`,
+			caught: (leadMin: number, extraMin: number) =>
+				`Vi havde varslet regnen, når der blev sendt et varsel højst ${leadMin} + ${extraMin} minutter, før den begyndte.`,
+			missing: 'Mangler der et radarbillede, gætter vi ikke. Så tæller varslet ikke med.'
+		},
 		generatedAt: (when: string) => `Beregnet ${when}.`,
 		/**
 		 * To aldre, fordi siden har to: den levende halvdel bygges om hver
@@ -507,5 +526,163 @@ export const da = {
 		title: 'Siden findes ikke',
 		body: 'Den side, du leder efter, findes ikke.',
 		backToMap: 'Tilbage til kortet'
+	},
+	/**
+	 * Ordlyden, når tallene er holdt op mod radaren i stedet for regnmålerne.
+	 * Samme stier som ovenfor; kun de sætninger, der siger noget andet, står
+	 * her (se ./truth.ts). Hvad “regn” og “rigtigt” betyder, står ét sted:
+	 * `quality.definitions`.
+	 */
+	radarTruth: {
+		panel: {
+			gaugeCalibratedNote:
+				'Procenterne viser, hvor sandsynligt det er, at radaren ser regn over stedet. Noget af den regn når aldrig jorden.',
+			calibratedBadge: 'Efterprøvet',
+			calibratedTooltip:
+				'Vi har sammenlignet vores procenter med det, radaren så bagefter.',
+			uncalibratedBadge: 'Ikke efterprøvet',
+			uncalibratedTooltip:
+				'Lige nu er procenterne ikke rettet til efter det, radaren plejer at vise bagefter.'
+		},
+		push: {
+			factTable: (pct: number, date: string) =>
+				`Du får besked ved mindst ${pct} %. Grænsen blev sat ${date} ud fra regnen på radaren.`,
+			factTableUndated: (pct: number) =>
+				`Du får besked ved mindst ${pct} %. Grænsen er sat ud fra regnen på radaren.`,
+			factOnset: (onsetPct: number, postPct: number, date: string | null) =>
+				`Du får besked, når sandsynligheden for, at regnen begynder, er mindst ${onsetPct} %${postPct > 0 ? `, og sandsynligheden for regn er mindst ${postPct} %` : ''}. ${postPct > 0 ? 'Grænserne' : 'Grænsen'} ${date ? `blev sat ${date}` : 'er sat'} ud fra regnen på radaren.`,
+			summaryOnset: (coordinates: string, leadMin: number, onsetPct: number, postPct: number) =>
+				`Du får besked ved ${coordinates}, når sandsynligheden for, at regnen begynder inden for cirka ${leadMin} minutter, er mindst ${onsetPct} %${postPct > 0 ? `, og sandsynligheden for regn er mindst ${postPct} %` : ''}.`
+		},
+		about: {
+			how: {
+				4: 'Til sidst retter vi sandsynligheden til efter det, radaren plejer at vise bagefter, så “70 %” gerne skulle betyde 70 %.'
+			},
+			limits: {
+				0: 'Radaren ser regn oppe i luften, ikke regn på jorden. Noget af den regn, den ser, når aldrig ned. Vi kan altså melde om regn, uden at du mærker noget, og i vores tal tæller det stadig som regn. Styrken, vi viser, er også oftere for høj end for lav.'
+			},
+			qualityBody:
+				'Når vi siger 70 %, skal det gerne regne 7 ud af 10 gange. Det holder vi øje med ved at sammenligne prognoserne med det, radaren så bagefter.'
+		},
+		quality: {
+			lead: 'Her sammenligner vi det, vi sagde, med det, radaren så bagefter. Når der står regn på siden, er det regn på radaren.',
+			headline: {
+				reliabilityTitle: 'Passer procenterne?',
+				reliabilityRadar: (said: string, radar: string) =>
+					`Når vi siger ${said}, ser radaren regn ${radar} af gangene.`,
+				reliabilityLead: (lead: number, n: string) =>
+					`Regn inden for ${lead} minutter · ${n} prognoser.`,
+				warningsLate: (
+					total: string,
+					days: number,
+					hits: string,
+					falseAlarms: string,
+					minutes: string
+				) =>
+					`Af ${total} varsler over ${days} dage var ${hits} rigtige og ${falseAlarms} forkerte. Regnen kom typisk ${minutes} min tidligere, end vi sagde.`,
+				warningsEarly: (
+					total: string,
+					days: number,
+					hits: string,
+					falseAlarms: string,
+					minutes: string
+				) =>
+					`Af ${total} varsler over ${days} dage var ${hits} rigtige og ${falseAlarms} forkerte. Regnen kom typisk ${minutes} min senere, end vi sagde.`,
+				warningsOnTime: (total: string, days: number, hits: string, falseAlarms: string) =>
+					`Af ${total} varsler over ${days} dage var ${hits} rigtige og ${falseAlarms} forkerte. Regnen kom typisk, da vi sagde.`,
+				warningsRates: (pod: string, far: string, stations: string) =>
+					`Når det begyndte at regne, havde vi varslet det ${pod} af gangene. ${far} af varslerne var forkerte. Målt på ${stations} steder.`,
+				marginBeats: (horizon: number, points: string) =>
+					`${horizon} minutter frem rammer vi bedre, end hvis vi gik ud fra, at regnen blev stående: ${points} point mere på en skala til 100.`,
+				marginBehind: (horizon: number, points: string) =>
+					`${horizon} minutter frem rammer vi dårligere, end hvis vi gik ud fra, at regnen blev stående: ${points} point mindre på en skala til 100.`,
+				marginTied: (horizon: number) =>
+					`${horizon} minutter frem rammer vi lige så godt, som hvis vi gik ud fra, at regnen blev stående.`,
+				marginDetail: (advection: string, persistence: string, frames: string) =>
+					`${advection} mod ${persistence}, hvor 1 er perfekt · målt på ${frames} radarbilleder.`
+			},
+			reliability: {
+				intro: 'Hver prik samler de gange, hvor vi sagde omtrent det samme. Jo længere mod højre, jo højere procent sagde vi. Jo højere oppe, jo oftere så radaren regn. På den stiplede linje passer tallene. Under linjen lovede vi for meget, over linjen for lidt.',
+				radar: 'Det, radaren så',
+				perfect: 'Her passer tallene',
+				axisX: 'Det sagde vi',
+				axisY: 'Radaren så regn',
+				tableCaption: (lead: number) => `Det, vi sagde, og det, radaren så: ${lead} minutter frem`,
+				colBin: 'Vi sagde',
+				colRadar: 'Radaren så regn',
+				colRadarN: 'Antal prognoser',
+				none: 'Det er ikke målt endnu.'
+			},
+			stations: {
+				title: 'Sted for sted',
+				intro: 'Hver prik er et sted, hvor vi holder øje med varslerne. Farven viser, hvor ofte vi havde varslet, når det begyndte at regne. Er der for få varsler på et sted, er prikken en ring, og farven viser i stedet, hvor godt procenterne passede.',
+				mapLabel: 'Kort over Danmark med de steder, vi måler på',
+				legendTitle: (national: string) =>
+					`Hvor ofte vi havde varslet regnen (hele landet: ${national})`,
+				legendTitleAbsolute: 'Hvor ofte vi havde varslet regnen',
+				legendNote:
+					'Farverne sammenligner hvert sted med hele landet. At et sted ligger under, betyder ikke, at varslerne ikke virker dér.',
+				legendUnknown: 'for lidt at måle på',
+				legendBrier: 'Ring: for få varsler. Farven viser, hvor godt procenterne passede.',
+				hint: 'Peg på en prik for at se tallene for stedet. De står også i listen nedenfor.',
+				stationLabel: (name: string, _kind: string) => `${name}`,
+				stationPod: (pod: string) => `regn vi havde varslet: ${pod}`,
+				stationFar: (far: string) => `forkerte varsler: ${far}`,
+				stationBrier: (brier: string) => `procenternes fejl: ${brier} (0 er bedst)`,
+				stationEvents: (events: string, warnings: string) =>
+					`${events} prognoser, ${warnings} varsler`,
+				stationNoScore: 'for få varsler til et tal',
+				none: 'Der er endnu ingen steder at vise.'
+			},
+			rainingNow: {
+				sentence: (agreement: string, pod: string, far: string) =>
+					`Radarbilledet er altid lidt gammelt, så vi regner os frem til, om det regner lige nu. Da billedet for det øjeblik kom, passede det ${agreement} af gangene. Når billedet viste regn, havde vi sagt det ${pod} af gangene. Når vi sagde regn, viste billedet ingen regn ${far} af gangene.`,
+				comparison: (observation: string) =>
+					`Havde vi bare brugt det nyeste billede, vi havde, ville det have passet ${observation} af gangene.`,
+				detail: (slots: string) => `Sammenlignet ${slots} gange.`
+			},
+			events: {
+				intro: 'De nyeste varsler, og hvad radaren så bagefter.',
+				colStation: 'Sted',
+				noRain: 'ingen regn i tide'
+			},
+			thresholds: {
+				intro: (_leadMin: number) =>
+					'Vi har afspillet måneders gemte prognoser med mange forskellige grænser og sammenlignet hver afspilning med regnen på radaren. Vi bruger de grænser, der gav flest rigtige varsler, uden at der blev sendt for mange.',
+				introNoLead:
+					'Vi har afspillet måneders gemte prognoser med mange forskellige grænser og sammenlignet hver afspilning med regnen på radaren. Vi bruger de grænser, der gav flest rigtige varsler, uden at der blev sendt for mange.',
+				fittedAt: (when: string) => `Grænserne er fra ${when}.`,
+				fallbackNote: (pct: number) => `Hvor der er for lidt at måle på, varsler vi ved ${pct} %.`,
+				none: 'Grænserne er ikke sat endnu.',
+				colPrecision: 'Rigtige varsler',
+				colRecall: 'Regn vi havde varslet',
+				colWarnings: 'Antal varsler',
+				insufficient: 'For lidt at måle på. Vi bruger standardgrænsen.'
+			},
+			methods: {
+				radarTitle: 'Radaren ser regn i luften',
+				radarBody:
+					'Radaren dækker hele landet, men den ser regn oppe i luften, ikke regn på jorden. Noget af regnen når aldrig ned, og bygninger og vindmøller kan ligne regn. Et varsel kan altså være rigtigt her på siden, uden at du mærkede en dråbe.',
+				subscriberRuleValue: (
+					threshold: string,
+					lead: number,
+					persistence: number,
+					rearm: number
+				) =>
+					`Når sandsynligheden for regn inden for ${lead} minutter er mindst ${threshold}${persistence > 1 ? ` ${persistence} gange i træk` : ''}. Der går mindst ${rearm} minutter, før du kan få et nyt.`,
+				subscriberRuleOnsetValue: (
+					onset: string,
+					post: string | null,
+					lead: number,
+					persistence: number,
+					rearm: number
+				) =>
+					`Når sandsynligheden for, at regnen begynder inden for cirka ${lead} minutter, er mindst ${onset}${post ? `, og sandsynligheden for regn er mindst ${post}` : ''}${persistence > 1 ? `, ${persistence} gange i træk` : ''}. Der går mindst ${rearm} minutter, før du kan få et nyt.`,
+				leadErrorNote:
+					'“For sent” i tabellen betyder, at regnen kom, før vi sagde. “For tidligt” betyder, at den kom senere.',
+				radarWindow: (from: string, to: string, events: string, points: string) =>
+					`Procenterne: ${from}–${to}, ${points} prognoser. Det begyndte at regne ${events} gange.`
+			}
+		}
 	}
 } as const;

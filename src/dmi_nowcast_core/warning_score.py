@@ -302,6 +302,12 @@ DEFAULT_COVERAGE_GAP_MIN = 20
 #: row is only interpretable beside the number its rule used. Null on every
 #: file written before the column existed — which is the honest answer for
 #: a row whose rule cannot be recovered, and never a guess at 40.
+#:
+#: ``model_wet`` / ``model_onset`` name the models that wrote the row's
+#: ``p_post_<lead>`` / ``p_onset_<lead>`` (their ``fitted_at_utc``). Null
+#: where no model wrote one, and in every file older than the columns.
+MODEL_WET_COLUMN = "model_wet"
+MODEL_ONSET_COLUMN = "model_onset"
 DECISION_COLUMNS: tuple[str, ...] = (
     "radar_ts",
     "generated_at",
@@ -315,6 +321,8 @@ DECISION_COLUMNS: tuple[str, ...] = (
     "armed_after",
     "streak_after",
     "threshold_pct",
+    MODEL_WET_COLUMN,
+    MODEL_ONSET_COLUMN,
 )
 
 #: Default per-lead probability columns: the leads the national products
@@ -383,6 +391,8 @@ def decision_schema(leads_min: Iterable[int] | None = None):
         # Nullable on purpose: a row from a file written before this
         # existed must read back "unknown", not a plausible default.
         ("threshold_pct", pa.int32()),
+        (MODEL_WET_COLUMN, pa.string()),
+        (MODEL_ONSET_COLUMN, pa.string()),
     ]
     fields += [(p_rain_column(lead), pa.float32()) for lead in _leads(leads_min)]
     return pa.schema(fields)
@@ -1884,6 +1894,7 @@ def score_warnings(
     coverage: Sequence[tuple[datetime, datetime]] | None = None,
     min_useful_lead_min: float = DEFAULT_MIN_USEFUL_LEAD_MIN,
     gauge_known: KnownGrid | None = None,
+    shared_onsets: bool = False,
 ) -> ScoreResult:
     """Match warnings to onsets; return per-warning, per-onset and totals.
 
@@ -1941,6 +1952,13 @@ def score_warnings(
     counting it as a hit would hide exactly the spam this scoring exists
     to detect.
 
+    ``shared_onsets`` turns that last rule off, for the radar definition
+    (:mod:`dmi_nowcast_core.radar_truth`): every warning with an onset in
+    its window is a hit, whether or not another warning had it too. The
+    onset keeps its first claim. ``hits`` then counts warnings and may
+    exceed the number of onsets caught, so a caller must read the share of
+    onsets caught from the onset rows, not from ``pod``.
+
     ``dry_min`` and ``onset_min_mm`` take no part in the matching — the
     onsets arrive already computed. They are carried into the summary so a
     stored result records the onset definition it was produced under.
@@ -1979,7 +1997,7 @@ def score_warnings(
                 continue
             if onset > sent + window:
                 break
-            if claimed_by[i] is not None:
+            if claimed_by[i] is not None and not shared_onsets:
                 continue
             pick = i
             break
@@ -2021,9 +2039,10 @@ def score_warnings(
             error = float(eta) - realised
             if in_time:
                 lead_errors.append(error)
-        claimed_by[pick] = sent
-        claimed_error[pick] = error
-        claimed_late[pick] = not in_time
+        if claimed_by[pick] is None:
+            claimed_by[pick] = sent
+            claimed_error[pick] = error
+            claimed_late[pick] = not in_time
         if in_time:
             hits += 1
         else:
@@ -2051,7 +2070,7 @@ def score_warnings(
     false_alarms = scored - hits - late
     pending_onsets = sum(1 for row in onset_rows if row.outcome == "pending")
     uncovered = sum(1 for row in onset_rows if row.outcome == "uncovered")
-    misses = len(onset_list) - hits - late - pending_onsets - uncovered
+    misses = sum(1 for row in onset_rows if row.outcome == "miss")
     skill = skill_scores(hits, false_alarms, misses, late)
     summary = {
         # ``warnings`` is the SCORED count, so hits + late + false_alarms

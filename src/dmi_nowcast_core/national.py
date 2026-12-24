@@ -16,7 +16,7 @@ all) — see its docstring.
 
 :func:`observed_rain_grid` adds a fifth, and the only one that looks
 backwards rather than forwards: the OBSERVED rain rate from the newest
-composite, block-p90 onto the same grid. The forecast products cannot
+composite, p90 over a 1 km disc onto the same grid. The forecast products cannot
 answer "is it raining here right now" — the ensemble's first timestep is
 already minutes into the future — so anything that must not say "rain
 incoming" into falling rain needs this grid as well.
@@ -57,6 +57,7 @@ from .dense_flow import (
     DEFAULT_SUPPORT_DILATION_PX,
     distance_to_support,
 )
+from .radar_truth import RADAR_MIN_VALID, RADAR_RADIUS_KM, p90_of_valid
 
 # Detection threshold, mm/h. Same value as
 # ``probabilistic.DB_THRESHOLD_MM_H``; restated here so this module's import
@@ -304,8 +305,9 @@ def observed_rain_grid(
     rain_mm_h: np.ndarray,
     *,
     downsample_factor: int = 4,
+    pixel_km: float = 0.5,
 ) -> np.ndarray:
-    """OBSERVED rain rate on the ×4 product grid: block-wise 90th percentile.
+    """OBSERVED rain rate on the ×4 product grid: p90 over a 1 km disc.
 
     The fifth national product, and the only one that is not a forecast.
     Everything else on the product grid answers "when will it rain here";
@@ -314,17 +316,25 @@ def observed_rain_grid(
     samples ``eta_min`` at a point can sample the observation at the very
     same pixel without a second geometry path.
 
-    Why p90 over the block rather than the block mean, max, or the strided
-    pixel: it mirrors the Home Assistant ``raining_now`` rule, which tests
-    the 90th percentile over a ~1 km disc around the home point (see the
-    ``detection_stat`` config default). ``f = 4`` at 500 m is a 2 × 2 km
-    block, the same order of area. DMI's composite is column-max
+    **Where a product pixel looks.** A point is read at ``round(row / f)``,
+    with ``row`` a native index whose whole numbers are pixel EDGES, so
+    product pixel ``(r, c)`` stands for the places around native edge
+    coordinate ``(f*r, f*c)``. The disc is centred exactly there, and each
+    value equals :func:`~dmi_nowcast_core.radar_truth.rain_at_points` at
+    that coordinate. (Until 2026-12 this was the ``f × f`` block STARTING at
+    ``(f*r, f*c)``, which read the rain about 1 km south and 1 km east of
+    the place.) At a known point, read ``rain_at_points`` on the native
+    field instead: this grid is up to half a product pixel away from it.
+
+    Why p90 over the disc rather than its mean, max, or one pixel: it
+    mirrors the Home Assistant ``raining_now`` rule (see the
+    ``detection_stat`` config default). DMI's composite is column-max
     reflectivity, so a single pixel of clutter, virga or a bright-band
-    speckle over-reads badly; the block max would inherit that, while the
-    block mean would wash out a genuine shower covering a quarter of the
-    block. p90 of 16 values sits between the 13th and 14th sorted value —
-    one hot pixel cannot lift a dry block, and a cell over 3 of the 16
-    native pixels already reads at its full rate.
+    speckle over-reads badly; the max would inherit that, while the mean
+    would wash out a genuine shower covering a quarter of the disc. With
+    ``f = 4`` at 500 m the disc is the 12 pixels around the corner, and p90
+    sits between the 10th and 11th sorted value: one hot pixel cannot lift
+    a dry disc, three already read at their full rate.
 
     Parameters
     ----------
@@ -335,26 +345,21 @@ def observed_rain_grid(
     downsample_factor:
         Product-grid stride ``f``. Must be the factor the products on the
         same grid were reduced with, or the grids will not align.
+    pixel_km:
+        Native pixel size, for the disc's radius.
 
     Returns
     -------
     float32 grid, shape ``rain_mm_h[::f, ::f].shape`` — the shape
     convention every other product-grid array uses (``run_ensemble`` and
-    ``motion_grids_kmh`` both stride-slice). A block is NaN only when
-    *every* native pixel in it is NaN, i.e. the block lies wholly outside
-    the composite; a partly-covered edge block reports the percentile of
-    the pixels it does have. Blocks past the last whole ``f × f`` block of
-    a non-divisible grid are padded with NaN, which is what keeps the
-    output the same shape as the stride-slice (cropping instead would drop
-    the final partial block and misalign every product to its right).
+    ``motion_grids_kmh`` both stride-slice). A value is NaN when fewer than
+    half of the disc's pixels are valid; a pixel outside the array counts
+    as missing.
 
-    Implementation note: this is ``np.nanpercentile(blocks, 90)`` per
-    block, computed by sorting each block instead of calling
-    ``nanpercentile`` — NumPy's generic path costs 2.75 s on the full
-    1728 × 1984 composite against 17 ms here, and the two agree to float32
-    rounding (pinned by a test). NaN sorts last, so the percentile index
-    is taken over the leading ``n`` non-NaN entries with NumPy's default
-    linear interpolation: virtual index ``(n - 1) · 0.9``.
+    Implementation note: the disc is the same few pixel offsets for every
+    product pixel, so it is gathered with that many stride-slices and
+    sorted, not with ``np.nanpercentile`` (seconds on the full
+    1728 × 1984 composite against tens of milliseconds here).
     """
     rain = np.asarray(rain_mm_h, dtype=np.float32)
     if rain.ndim != 2:
@@ -363,38 +368,25 @@ def observed_rain_grid(
         raise ValueError(f"downsample_factor must be >= 1, got {downsample_factor}")
 
     f = int(downsample_factor)
+    radius = RADAR_RADIUS_KM / float(pixel_km)
+    reach = int(math.ceil(radius))
+    # Pixel k has its centre at k + 0.5, measured from the edge coordinate.
+    offsets = [
+        (dy, dx)
+        for dy in range(-reach, reach)
+        for dx in range(-reach, reach)
+        if (dy + 0.5) ** 2 + (dx + 0.5) ** 2 <= radius ** 2 + 1e-9
+    ]
+    if not offsets:
+        raise ValueError(f"no pixel centre within the disc at {pixel_km} km pixels")
     # The shape every other product on this grid has, by construction.
-    product_shape = rain[::f, ::f].shape
-    if f == 1:
-        return rain.astype(np.float32, copy=True)
-
-    rows, cols = rain.shape
-    pad_r, pad_c = (-rows) % f, (-cols) % f
-    if pad_r or pad_c:
-        rain = np.pad(
-            rain, ((0, pad_r), (0, pad_c)), constant_values=np.float32(np.nan),
-        )
-    h, w = rain.shape[0] // f, rain.shape[1] // f
-    # (h, w, f*f): one row per product pixel, holding its native block.
-    blocks = rain.reshape(h, f, w, f).transpose(0, 2, 1, 3).reshape(h, w, f * f)
-
-    ordered = np.sort(blocks, axis=-1)          # NaN sorts to the end
-    n_valid = np.count_nonzero(~np.isnan(blocks), axis=-1)
-    # NumPy's default "linear" percentile over the n valid entries.
-    virtual = np.maximum(n_valid - 1, 0) * 0.9
-    lo = np.floor(virtual).astype(np.intp)
-    hi = np.ceil(virtual).astype(np.intp)
-    frac = (virtual - lo).astype(np.float32)
-    below = np.take_along_axis(ordered, lo[..., None], axis=-1)[..., 0]
-    above = np.take_along_axis(ordered, hi[..., None], axis=-1)[..., 0]
-    p90 = below + frac * (above - below)
-
-    out = np.where(n_valid > 0, p90, np.float32(np.nan)).astype(np.float32)
-    assert out.shape == product_shape, (
-        f"observed grid {out.shape} must match the stride-sliced product "
-        f"grid {product_shape}"
-    )
-    return out
+    h, w = rain[::f, ::f].shape
+    padded = np.pad(rain, reach, constant_values=np.float32(np.nan))
+    disc = np.empty((h * w, len(offsets)), dtype=np.float32)
+    for k, (dy, dx) in enumerate(offsets):
+        disc[:, k] = padded[reach + dy::f, reach + dx::f][:h, :w].ravel()
+    out = p90_of_valid(disc, len(offsets) * RADAR_MIN_VALID)
+    return out.astype(np.float32).reshape(h, w)
 
 
 def motion_grids_kmh(

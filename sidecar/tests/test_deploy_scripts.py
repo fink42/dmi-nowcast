@@ -13,8 +13,11 @@ No docker, no network: a stub ``docker`` on PATH records its argv.
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -448,6 +451,44 @@ def test_quality_report_passes_the_rule_into_both_blocks() -> None:
     for block, name in [(served, "served_rule"), (fit, "fit")]:
         assert '"persistence_obs": int(persistence_obs),' in block, name
         assert '"rearm_after_min": int(rearm_after_min),' in block, name
+
+
+@pytest.mark.parametrize("probability", ["postprocess", "curve"])
+def test_quality_report_names_both_served_models(probability: str) -> None:
+    """The nightly job hands the served rule the onset model too; without it
+    limits fitted on the radar belong to no pair of models.
+
+    The script's own config block is lifted out and run on its own
+    argument list, so a shifted argument shows up as well.
+    """
+    text = (DEPLOY_DIR / "quality_report.sh").read_text()
+    call, rest = text.split("config_json=$(run_in_repo python - ")[1].split(
+        "<<'CFG'", 1,
+    )
+    body = rest.split("\n", 1)[1].split("\nCFG\n")[0]
+    given = {
+        "live_days": "90", "fit_on": "false", "post_on": "false",
+        "fit_leads": "20,30", "fit_design_leads": "10,20", "fit_l2": "1.0",
+        "fit_probability": probability, "served_rule": "1",
+        "gauge_reliability": "1", "served_lead": "30",
+        "served_fallback": "40", "persistence_obs": "1",
+        "rearm_after_min": "60", "postprocess_out": "/data/wet.json",
+        "onset_model": "/data/onset.json",
+        "thresholds_out": "/data/limits.json",
+    }
+    names = re.findall(r'"\$(\w+)"', call.split("${inputs")[0])
+    proc = subprocess.run(
+        [sys.executable, "-", *(given.get(n, "x") for n in names)],
+        input=body, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+    )
+    assert proc.returncode == 0, proc.stderr
+    options = json.loads(proc.stdout)["served_rule"]["options"]
+    model = probability == "postprocess"
+    assert options["postprocess_model"] == ("/data/wet.json" if model else None)
+    assert options["onset_model"] == ("/data/onset.json" if model else None)
+    assert options["thresholds_path"] == "/data/limits.json"
+    assert (options["persistence_obs"], options["rearm_after_min"]) == (1, 60)
 
 
 # --- 4. replay.sh: the flow-variant arm (H4, 2026-09-13) ---------------

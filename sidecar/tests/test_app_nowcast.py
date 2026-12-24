@@ -27,6 +27,7 @@ from pyproj import CRS, Transformer
 from dmi_nowcast_core.geo import CompositeGeo
 from dmi_nowcast_core.national import NationalProducts
 from dmi_nowcast_core.parse import parse_composite
+from dmi_nowcast_core.radar_truth import rain_at_points
 from dmi_nowcast_sidecar.app import _safe_nowcast_name, create_app
 from dmi_nowcast_sidecar.compute import CycleEngine, NationalSnapshot
 from dmi_nowcast_sidecar.config import Config
@@ -534,6 +535,36 @@ def test_sample_point_series_is_none_when_none_is_supplied(
     sample = _home_sample(products, geo)
     assert sample.forecast_mm_h is None
     assert _home_sample(products, geo, forecast_mm_h={}).forecast_mm_h == {}
+
+
+def test_sample_point_reads_the_observation_at_the_place_itself(
+    products: NationalProducts, geo: CompositeGeo,
+) -> None:
+    """With the native field the observation is the 1 km disc around the
+    point, not the nearest product pixel's — and it wins over the grid."""
+    home = geo.lonlat_to_grid(HOME_LON, HOME_LAT)
+    native = np.zeros(geo.composite.reflectivity_dbz.shape, np.float32)
+    # A shower whose centre is 1.5 pixels south-east of the place.
+    r, c = int(home.row), int(home.col)
+    native[r - 1:r + 5, c - 1:c + 5] = 4.0
+    grid = np.full_like(products.eta_min, 9.0)
+    pixel_km = geo.composite.xscale_m / 1000.0
+
+    sample = _home_sample(
+        products, geo, observed_mm_h=grid, rain_mm_h=native, pixel_km=pixel_km,
+    )
+    expected = rain_at_points(
+        native, [home.row], [home.col], pixel_km=pixel_km,
+    )[0]
+    assert sample.observed_mm_h == expected
+    # Without it, the grid is the fallback; without either, unknown.
+    assert _home_sample(products, geo, observed_mm_h=grid).observed_mm_h == 9.0
+    assert _home_sample(products, geo).observed_mm_h is None
+    # Nodata at the place is unknown, never the grid's answer.
+    native[:] = np.nan
+    assert _home_sample(
+        products, geo, observed_mm_h=grid, rain_mm_h=native, pixel_km=pixel_km,
+    ).observed_mm_h is None
 
 
 def test_sample_point_series_reads_the_same_pixel_as_every_product(

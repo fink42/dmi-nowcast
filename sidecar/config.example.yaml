@@ -158,6 +158,13 @@ lightning:
 #   # scripts/sweep_thresholds.py) and re-read without a restart. null ->
 #   # <storage.data_dir>/push_thresholds.json. Missing or unreadable is
 #   # not an error: every horizon falls back to 40 %.
+#   #
+#   # A table may name the two models it was fitted with (its ``models``
+#   # block); without the block it belongs to models fitted on the rain
+#   # gauges. The service uses this file, else push_thresholds.prev.json,
+#   # whichever belongs to the models it has loaded. While neither does, no
+#   # rain-start notifications are sent and /healthz says
+#   # "limits_mismatch": true.
 #   thresholds_path: null
 #   # The fitted post-processing model the notifications are DECIDED on
 #   # (Phase H, H-P), written by quality_report.fit_postprocess below and
@@ -500,6 +507,10 @@ quality_report:
     # what makes installing an offline artefact
     # (sidecar/deploy/install_artifact.sh) a complete operation rather than
     # one that survives until 03:40.
+    #
+    # A model fitted on the radar (its ``truth`` block) is never
+    # overwritten, and neither are the limits that belong to one: both
+    # nightly fits only know the gauges, and both stand down.
     #
     # Set this only for a model the guard cannot tell apart from its own:
     # same kind, same design, at-gauge, but fitted elsewhere — on more

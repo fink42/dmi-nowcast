@@ -92,6 +92,7 @@ Conventions
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -162,6 +163,12 @@ __all__ = [
     "TARGET_WET",
     "TARGET_ONSET",
     "TARGETS",
+    "TRUTH_GAUGE",
+    "TRUTH_RADAR",
+    "TRUTH_KINDS",
+    "truth_kind",
+    "serving_problem",
+    "without_families",
     "ONSET_PREFIX",
     "ONSET_COLUMN_TEMPLATE",
     "target_column_template",
@@ -330,8 +337,8 @@ def raw_fraction_column(lead: int) -> str:
 #: :func:`feature_columns`.
 #:
 #: Columns the decision schema ALREADY carries and the model also reads —
-#: ``observed_mm_h`` (the block-p90 observed rain at the station's product
-#: pixel, i.e. the "obs_p90_mm_h" of the plan), ``eta_min``,
+#: ``observed_mm_h`` (the p90 observed rain over the 1 km disc around the
+#: station, i.e. the "obs_p90_mm_h" of the plan), ``eta_min``,
 #: ``intensity_mm_h`` and ``p_rain_<lead>`` — are deliberately NOT
 #: duplicated here. One column, one writer.
 SCALAR_FEATURE_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -880,6 +887,22 @@ POST_COLUMN_TEMPLATE = POST_PREFIX + "{lead}"
 TARGET_WET = "wet"
 TARGET_ONSET = "onset"
 TARGETS: tuple[str, ...] = (TARGET_WET, TARGET_ONSET)
+
+#: What a document's outcomes were read from. The optional ``truth`` header
+#: block (:func:`dmi_nowcast_core.radar_truth.truth_header`) names it; a
+#: document without the block was fitted on the rain gauges, as every one
+#: written before the block existed was. The target stays ``wet`` /
+#: ``onset`` either way.
+TRUTH_GAUGE = "gauge"
+TRUTH_RADAR = "radar"
+TRUTH_KINDS: tuple[str, ...] = (TRUTH_GAUGE, TRUTH_RADAR)
+
+
+def truth_kind(header: Any) -> str:
+    """The truth a ``truth`` header block states; no block is the gauges."""
+    if not isinstance(header, Mapping):
+        return TRUTH_GAUGE
+    return str(header.get("kind") or TRUTH_GAUGE)
 
 #: Prefix of the out-of-fold ONSET probability a ``--target onset`` fit
 #: writes back — beside ``p_post_<lead>`` rather than over it, so a copy
@@ -2365,9 +2388,14 @@ class DesignSpec:
     #: shared design collapses. Resolved at fit time from the design's own
     #: columns, stored so serving replays the same selection.
     own_columns: tuple[tuple[str, tuple[tuple[int, str], ...]], ...] = ()
+    #: Feature families this design was fitted WITHOUT. The lists above
+    #: already leave them out (:func:`without_families`); this is what
+    #: removes a family's v1 columns, which no list names, and it says so
+    #: in the document. Written only when there is one.
+    drop_families: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        out = {
             "version": self.version,
             "extra_columns": list(self.extra_columns),
             "log_columns": list(self.log_columns),
@@ -2383,6 +2411,9 @@ class DesignSpec:
                 for name, sources in self.own_columns
             ],
         }
+        if self.drop_families:
+            out["drop_families"] = list(self.drop_families)
+        return out
 
     @classmethod
     def from_json(cls, raw: Mapping[str, Any] | None) -> "DesignSpec":
@@ -2416,6 +2447,9 @@ class DesignSpec:
                     ),
                 )
                 for entry in raw.get("own_columns") or ()
+            ),
+            drop_families=tuple(
+                str(name) for name in raw.get("drop_families") or ()
             ),
         )
 
@@ -2530,8 +2564,12 @@ def design_spec(
     *,
     version: str = DESIGN_V1,
     shared_lead: bool = False,
+    drop_families: Sequence[str] = (),
 ) -> DesignSpec:
     """Resolve the design for one fit, reading the catalogue at run time.
+
+    ``drop_families`` leaves whole feature families out of the design, and
+    the spec says so, so serving rebuilds exactly the fitted columns.
 
     ``features`` is the training rows, used only to place the spline knots
     at their quantiles; ``None`` gives a spec with no splines, which is
@@ -2552,12 +2590,12 @@ def design_spec(
     in_design = tuple(sorted({int(x) for x in leads}))
     lead_column = LEAD_COLUMN if shared_lead else None
     if version == DESIGN_V1:
-        return DesignSpec(
+        return without_families(DesignSpec(
             version=version, lead_column=lead_column,
             own_columns=_own_columns(
                 _v1_design_columns(in_design), in_design,
             ) if shared_lead else (),
-        )
+        ), drop_families)
 
     catalogue = [name for name, _definition in feature_columns(in_design)]
     raw_names = {raw_fraction_column(lead) for lead in in_design}
@@ -2613,7 +2651,7 @@ def design_spec(
     # afternoon and winter stratiform does not care what time it is.
     for angle in ("hour_sin", "hour_cos"):
         interactions += [(angle, season) for season in seasons]
-    return DesignSpec(
+    return without_families(DesignSpec(
         version=version,
         extra_columns=extras,
         log_columns=logged,
@@ -2623,6 +2661,43 @@ def design_spec(
         own_columns=_own_columns(
             _base_design_columns(in_design, extras, logged), in_design,
         ) if shared_lead else (),
+    ), drop_families)
+
+
+def without_families(
+    spec: DesignSpec, drop_families: Sequence[str],
+) -> DesignSpec:
+    """``spec`` with whole feature families taken out.
+
+    Every list loses the family's entries — an interaction when either
+    parent is in it — so the stored design names the fitted columns and no
+    others. The v1 columns are in no list; :attr:`DesignSpec.drop_families`
+    is what :func:`design_columns` and :func:`build_design` remove those by.
+    """
+    families = tuple(dict.fromkeys(str(name) for name in drop_families))
+    if not families:
+        return spec
+    logged = set(spec.log_columns)
+
+    def kept(name: str) -> bool:
+        return bool(_column_mask([name], families)[0])
+
+    extras = tuple(
+        name for name in spec.extra_columns
+        if kept(_extra_design_name(name, name in logged))
+    )
+    return dataclasses.replace(
+        spec,
+        extra_columns=extras,
+        log_columns=tuple(name for name in spec.log_columns if name in extras),
+        splines=tuple(entry for entry in spec.splines if kept(entry[0])),
+        interactions=tuple(
+            pair for pair in spec.interactions if kept(_interaction_name(*pair))
+        ),
+        own_columns=tuple(
+            entry for entry in spec.own_columns if kept(entry[0])
+        ),
+        drop_families=families,
     )
 
 
@@ -2705,6 +2780,9 @@ def design_columns(
     if spec.lead_column:
         names += [name for name, _sources in spec.own_columns]
         names += list(LEAD_COLUMNS)
+    if spec.drop_families:
+        keep = _column_mask(names, spec.drop_families)
+        names = [name for name, ok in zip(names, keep) if ok]
     return tuple(names)
 
 
@@ -2938,6 +3016,17 @@ def build_design(
                 columns.append(np.full(n, np.nan))
             for _name in LEAD_COLUMNS:
                 columns.append(np.full(n, np.nan))
+
+        if spec.drop_families:
+            # Last, because the splines and interactions above read base
+            # columns by position.
+            keep = _column_mask(
+                design_columns(
+                    leads, dataclasses.replace(spec, drop_families=()),
+                ),
+                spec.drop_families,
+            )
+            columns = [column for column, ok in zip(columns, keep) if ok]
 
     design = np.empty((n, len(columns)), dtype=np.float64)
     for index, column in enumerate(columns):
@@ -4205,6 +4294,15 @@ class PostprocessModel:
     #: quantity from the wet model's, and a threshold fitted on one means
     #: nothing on the other. Additive with the historical default.
     target: str = TARGET_WET
+    #: The ``truth`` header block, or None for a model fitted on the
+    #: gauges. Serving pairs the push limits by it
+    #: (:func:`dmi_nowcast_core.push_thresholds.limits_match`).
+    truth: Mapping[str, Any] | None = None
+
+    @property
+    def truth_kind(self) -> str:
+        """:data:`TRUTH_RADAR` or :data:`TRUTH_GAUGE`."""
+        return truth_kind(self.truth)
 
     # -- prediction ---------------------------------------------------------
 
@@ -4385,6 +4483,8 @@ class PostprocessModel:
                 for lead in sorted(self.models)
             },
         }
+        if self.truth is not None:
+            out["truth"] = dict(self.truth)
         if self.shared_trees is not None:
             out["shared_trees"] = self.shared_trees.to_json()
         return out
@@ -4446,6 +4546,7 @@ class PostprocessModel:
             shared_trees=shared_trees,
             protocol=protocol,
             target=target,
+            truth=None if raw.get("truth") is None else dict(raw["truth"]),
         )
 
     @classmethod
@@ -4737,6 +4838,7 @@ def fit_postprocess(
     stations: Any | None = None,
     protocol: str = PROTOCOL_AT_GAUGE,
     target: str = TARGET_WET,
+    truth_block: Mapping[str, Any] | None = None,
 ) -> PostprocessModel:
     """Fit one model + isotonic map per lead on ``rows``.
 
@@ -4765,6 +4867,9 @@ def fit_postprocess(
     or :data:`TARGET_ONSET` — and, like ``protocol``, is recorded rather
     than acted on: the caller built ``truth``, and nothing about a pair
     of arrays says afterwards which event they were labels for.
+    ``truth_block`` is the document's ``truth`` header for the same reason
+    (:func:`~dmi_nowcast_core.radar_truth.truth_header` for labels read
+    from the radar); None means the gauges.
 
     Both stages of each lead are fitted on the SAME rows: the model first,
     then the isotonic map of its output. That is in-sample for the
@@ -4802,13 +4907,10 @@ def fit_postprocess(
 
     spec = design_spec(
         rows, in_design, version=chosen.design, shared_lead=chosen.shared_lead,
+        drop_families=chosen.drop_families,
     )
     names = design_columns(in_design, spec)
     design = build_design(rows, in_design, spec)
-    keep = _column_mask(names, chosen.drop_families)
-    if not keep.all():
-        design = design[:, keep]
-        names = tuple(name for name, ok in zip(names, keep) if ok)
     standardiser = Standardiser.fit(design)
     x_all = design if chosen.is_trees else standardiser.transform(design)
     del design
@@ -4861,7 +4963,43 @@ def fit_postprocess(
         shared_trees=shared_trees,
         protocol=chosen_protocol,
         target=chosen_target,
+        truth=None if truth_block is None else dict(truth_block),
     )
+
+
+def serving_problem(model: PostprocessModel) -> str | None:
+    """Why this model could not score a live row, or None when it can.
+
+    Two checks. The design the document describes must have exactly the
+    columns the model was fitted on, in that order. And the model must
+    answer for one made-up row at every lead, which catches whatever the
+    first does not.
+    """
+    names = design_columns(model.design_leads, model.spec)
+    if names != tuple(model.feature_names):
+        extra = [n for n in names if n not in model.feature_names]
+        lost = [n for n in model.feature_names if n not in names]
+        return (
+            f"the stored design builds {len(names)} column(s) but the model "
+            f"was fitted on {len(model.feature_names)} "
+            f"(not fitted: {extra[:3]}, not built: {lost[:3]})"
+        )
+    row: dict[str, Any] = {
+        name: np.ones(1)
+        for name in (
+            *DESIGN_SOURCE_COLUMNS, *model.spec.extra_columns,
+            *(raw_fraction_column(lead) for lead in model.design_leads),
+        )
+    }
+    row["season"] = np.asarray([SEASONS[0]])
+    try:
+        scored = model.predict(row)
+    except Exception as exc:  # noqa: BLE001 — whatever it is, it cannot serve
+        return f"it cannot score a row: {type(exc).__name__}: {exc}"
+    for lead, values in scored.items():
+        if np.shape(values) != (1,) or not 0.0 <= float(values[0]) <= 1.0:
+            return f"lead {int(lead)} does not answer with a probability"
+    return None
 
 
 def fill_shared_columns(
@@ -5087,6 +5225,7 @@ def out_of_fold_predictions(
     train_mask: Callable[[np.ndarray, int], np.ndarray] | None = None,
     log: Callable[[str], None] | None = None,
     fold_cache: Path | str | None = None,
+    truth_name: str = TRUTH_GAUGE,
 ) -> dict[str, Any]:
     """Held-out predictions for one configuration, one fold per (year, month).
 
@@ -5111,8 +5250,9 @@ def out_of_fold_predictions(
 
     ``fold_cache`` is a directory each finished fold is saved in, so a
     stopped run continues where it was. A saved fold is reused only when
-    the design, the outcomes, the folds, the settings, this code and the
-    LightGBM version are all the ones that wrote it (:class:`_FoldCache`).
+    the design, the outcomes, who they come from (``truth_name``), the
+    folds, the settings, this code and the LightGBM version are all the
+    ones that wrote it (:class:`_FoldCache`).
     It cannot be combined with ``train_mask``.
 
     Returns ``{"out_of_fold": {lead: array}, "folds": [...]}``; a row a
@@ -5150,7 +5290,8 @@ def out_of_fold_predictions(
             raise ValueError("fold_cache cannot be combined with train_mask")
         cache = _FoldCache.open(
             Path(fold_cache), design=design, names=names, outcomes=outcomes,
-            plan=plan, settings=chosen, season=season_ids,
+            plan=plan, settings=chosen, truth_name=truth_name,
+            season=season_ids,
             stations=station_ids if chosen.station_offsets else None,
         )
 
@@ -5260,8 +5401,9 @@ class _FoldCache:
     """Finished folds on disk, in a directory named after everything that
     decided them.
 
-    The name is a hash of the design matrix, the outcomes, the fold plan,
-    the settings, the source of the four modules a fold runs through, and the
+    The name is a hash of the design matrix, the outcomes and who they come
+    from, the fold plan, the settings (the dropped feature families are one
+    of them), the source of the four modules a fold runs through, and the
     LightGBM version. Change any of them and the directory is another one,
     so a stale fold cannot be read: it is simply not found.
     """
@@ -5279,6 +5421,7 @@ class _FoldCache:
         outcomes: Mapping[int, tuple[np.ndarray, np.ndarray]],
         plan: "FoldPlan",
         settings: FitSettings,
+        truth_name: str,
         season: np.ndarray | None,
         stations: np.ndarray | None,
     ) -> "_FoldCache":
@@ -5300,7 +5443,8 @@ class _FoldCache:
         for source in ("postprocess", "postprocess_trees", "calibrate", "national"):
             digest.update(here.with_name(f"{source}.py").read_bytes())
         digest.update(json.dumps(
-            [list(names), settings.to_json(), sorted(outcomes), version],
+            [list(names), settings.to_json(), sorted(outcomes), version,
+             str(truth_name)],
             sort_keys=True, default=str,
         ).encode())
         add(design)
@@ -5357,14 +5501,9 @@ def _design_context(
     spec = design_spec(
         rows, in_design,
         version=settings.design, shared_lead=settings.shared_lead,
+        drop_families=settings.drop_families,
     )
-    names = design_columns(in_design, spec)
-    design = build_design(rows, in_design, spec)
-    keep = _column_mask(names, settings.drop_families)
-    if not keep.all():
-        design = design[:, keep]
-        names = tuple(name for name, ok in zip(names, keep) if ok)
-    return spec, tuple(names), design
+    return spec, design_columns(in_design, spec), build_design(rows, in_design, spec)
 
 
 def leave_one_month_out(
@@ -5389,6 +5528,7 @@ def leave_one_month_out(
     baseline_label: str = "curve",
     stations: Any | None = None,
     fold_cache: Path | str | None = None,
+    truth_name: str = TRUTH_GAUGE,
 ) -> dict[str, Any]:
     """Out-of-fold scores for the post-processor and its baseline.
 
@@ -5410,6 +5550,9 @@ def leave_one_month_out(
     fold_cache:
         Directory for finished folds, of the model and of a refitted
         baseline alike (see :func:`out_of_fold_predictions`).
+    truth_name:
+        Who ``truth`` was read from, :data:`TRUTH_GAUGE` or
+        :data:`TRUTH_RADAR`. Only names the fold cache.
     baseline_settings:
         Fit a MODEL as the baseline instead, on the same folds — the v1
         design and the shipped logistic (``--baseline refit-v1``) is the
@@ -5442,7 +5585,7 @@ def leave_one_month_out(
     held = out_of_fold_predictions(
         rows, truth, wanted, month=month, settings=chosen,
         design_leads=in_design, stations=stations, folds=folds, log=log,
-        fold_cache=fold_cache,
+        fold_cache=fold_cache, truth_name=truth_name,
     )
     out_of_fold = held["out_of_fold"]
     fold_reports = held["folds"]
@@ -5455,7 +5598,7 @@ def leave_one_month_out(
             rows, truth, wanted, month=month,
             settings=baseline_settings.validate(),
             design_leads=in_design, stations=stations, folds=folds, log=None,
-            fold_cache=fold_cache,
+            fold_cache=fold_cache, truth_name=truth_name,
         )["out_of_fold"]
 
     if strata is None:

@@ -289,28 +289,26 @@ export const percent = (p: number): number => Math.round(p * 100);
 /**
  * The probability to SHOW at each lead, and where it came from.
  *
- * Since 2026-09-11 the site serves the gauge-trained post-processed model:
- * the panel, the push notification and the quality page's gauge curve are all
- * about that one number. `p_post` is therefore preferred wherever the server
- * supplied it, and the curve-calibrated `pRain` is the fallback for every
- * lead it did not — per lead, not per point, because a model may be fitted
- * for some horizons and not others and a bar chart mixing the two silently
- * would be a chart of two different claims.
+ * Since 2026-09-11 the site serves the post-processed model: the panel, the
+ * push notification and the quality page are all about that one number.
+ * `p_post` is therefore shown wherever the server supplied it.
  *
- * `source` is `postprocess` only when at least one lead is actually the
- * model's: a forecast where every bar is the curve must not carry a note
- * saying the numbers are gauge-calibrated.
+ * All bars come from one model. A lead the model does not answer for, while
+ * it answers for others, is null and so not drawn: the curve's number beside
+ * the model's is another claim, and it could say 40 % within 10 minutes next
+ * to 25 % within 20. In practice that lead is 10 minutes, until a model is
+ * fitted for it. Only where the model is silent at every lead is `pRain`, the
+ * curve, shown — then at every lead.
  */
 export function servedProbabilities(forecast: PointForecast): {
 	leads: { leadMin: number; pRain: number | null }[];
 	source: 'postprocess' | 'curve';
 } {
-	let usedModel = false;
-	const leads = forecast.perLead.map((lead) => {
-		const post = lead.pPost ?? null;
-		if (post !== null) usedModel = true;
-		return { leadMin: lead.leadMin, pRain: post !== null ? post : lead.pRain };
-	});
+	const usedModel = forecast.perLead.some((lead) => (lead.pPost ?? null) !== null);
+	const leads = forecast.perLead.map((lead) => ({
+		leadMin: lead.leadMin,
+		pRain: usedModel ? (lead.pPost ?? null) : lead.pRain
+	}));
 	return { leads, source: usedModel ? 'postprocess' : 'curve' };
 }
 

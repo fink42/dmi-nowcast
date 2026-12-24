@@ -10,7 +10,7 @@
  * outline and the dots cannot drift apart.
  *
  * The colour is `warn_pod` — of the rain that arrived at this station, how
- * much we warned about — falling back to `brier_gauge` where a station has
+ * much we warned about — falling back to the Brier score where a station has
  * too few warnings for a POD, and to "no score" where it has neither. The
  * fallback is stated in the legend rather than hidden: a dot coloured by a
  * different measurement is not the same dot.
@@ -112,6 +112,10 @@ export function podBandEdges(reference: number | null): [number, number, number]
 const bandOf = (value: number, edges: readonly [number, number, number]): QualityBand =>
 	value < edges[0] ? 'poor' : value < edges[1] ? 'fair' : value < edges[2] ? 'good' : 'best';
 
+/** The station's Brier score, against whichever truth the report has. */
+export const stationBrier = (properties: StationProperties): number | null =>
+	properties.brier_radar ?? properties.brier_gauge;
+
 /**
  * `reference` is the national POD as a fraction, or null when the headline
  * has no warnings section to take it from — in which case the POD falls back
@@ -126,7 +130,7 @@ export function stationScore(
 		const value = clamp01(pod);
 		return { value, basis: 'pod', band: bandOf(value, podBandEdges(reference)) };
 	}
-	const brier = properties.brier_gauge;
+	const brier = stationBrier(properties);
 	if (brier !== null && Number.isFinite(brier)) {
 		const value = clamp01(1 - (brier - BRIER_GOOD) / (BRIER_POOR - BRIER_GOOD));
 		return { value, basis: 'brier', band: bandOf(value, ABSOLUTE_EDGES) };

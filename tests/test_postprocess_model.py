@@ -1199,6 +1199,30 @@ class TestFoldCache:
         assert not any("fold cache" in line for line in lines)
         assert len(list(tmp_path.iterdir())) == 4
 
+    def test_neither_do_other_families_or_another_truth(self, tmp_path) -> None:
+        """Even where every number the fold sees is the same."""
+        data = _shared_fixture(seed=66)
+        self._run(data, tmp_path)
+        lines: list[str] = []
+        # No such column in this v1 design: same matrix, other settings.
+        families = pp.FitSettings(
+            kind=pp.KIND_LOGISTIC, drop_families=("gauge", "neighbour"),
+        )
+        self._run(data, tmp_path, log=lines.append, settings=families)
+        for settings in (self.LOGISTIC, families):
+            pp.leave_one_month_out(
+                data["features"], data["truth"], data["leads"],
+                month=data["month"], day=data["month"],
+                baseline={lead: data["features"][
+                    pp.raw_fraction_column(data["leads"][0])
+                ] for lead in data["leads"]},
+                settings=settings, design_leads=data["leads"], n_resamples=0,
+                fold_cache=tmp_path, truth_name=pp.TRUTH_RADAR,
+                log=lines.append,
+            )
+        assert not any("fold cache" in line for line in lines)
+        assert len(list(tmp_path.iterdir())) == 4
+
     def test_it_refuses_a_narrowed_training_set(self, tmp_path) -> None:
         data = _shared_fixture(seed=64)
         with pytest.raises(ValueError, match="fold_cache"):

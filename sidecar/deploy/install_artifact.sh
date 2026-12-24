@@ -51,17 +51,30 @@
 #      public only makes sense in a hurry or with sync off — the next sync
 #      overwrites it with whatever the private instance serves.
 #
+# MODELS AND LIMITS TOGETHER
+# --------------------------
+# A push_thresholds.json with a ``models`` block belongs to the two models it
+# names, and one without belongs to models fitted on the gauges. The service
+# uses push_thresholds.json, else push_thresholds.prev.json, whichever belongs
+# to the models it has loaded, so the three files may be installed in any
+# order. While none does, no rain-start notifications are sent, the log says
+# push_thresholds_mismatch and /healthz says "limits_mismatch": true.
+#
 # ROLLBACK
 # --------
 #   * Put the previous generation back — one command, no refit:
 #       docker exec -u 0 dmi-nowcast-sidecar sh -c \
 #         'cd /var/lib/dmi-nowcast && cp -p postprocess.prev.json postprocess.json'
-#     Then refit the thresholds on it (or let the nightly job do it).
+#     Then refit the thresholds on it (or let the nightly job do it). Two
+#     radar models go back together, and their previous limits follow by
+#     themselves.
 #   * To go back to the nightly logistic altogether: make sure
 #     ``fit_postprocess.hold`` is false, move the installed model out of
 #     the way (``mv postprocess.json postprocess.installed.json``) and the
 #     next nightly refit writes a fresh logistic into the empty slot and
-#     refits the thresholds on it.
+#     refits the thresholds on it. With limits fitted on the radar in
+#     service the nightly jobs write nothing: copy push_thresholds.prev.json
+#     (the gauge limits) back over push_thresholds.json first.
 #
 # Configuration via env vars, loaded from the repo-root .env exactly as
 # deploy.sh does (see .env.example): DEPLOY_SSH_HOST, DEPLOY_SSH_PORT,
@@ -103,7 +116,7 @@ while [[ $# -gt 0 ]]; do
         --stack) stack="${2:?--stack needs a value}"; shift;;
         --stack=*) stack="${1#*=}";;
         --dry-run) dry_run=1;;
-        -h|--help) sed -n '2,75p' "${BASH_SOURCE[0]}"; exit 0;;
+        -h|--help) sed -n '2,89p' "${BASH_SOURCE[0]}"; exit 0;;
         -*) echo "unknown arg: $1" >&2; exit 2;;
         *) files+=("$1");;
     esac
@@ -155,6 +168,12 @@ else
 fi
 DATA_DIR="${DATA_DIR:-/var/lib/dmi-nowcast}"
 
+# The model and the limits are checked with the service's own loader, so the
+# interpreter needs the service's packages: the sidecar's own environment
+# unless PYTHON says otherwise.
+if [[ -z "${PYTHON:-}" && -x "$REPO_ROOT/sidecar/.venv/bin/python" ]]; then
+    PYTHON="$REPO_ROOT/sidecar/.venv/bin/python"
+fi
 PYTHON="${PYTHON:-python3}"
 
 # --- 1. validate locally ---------------------------------------------------
@@ -172,7 +191,8 @@ table_schema=$(sed -n 's/^THRESHOLDS_SCHEMA_VERSION *= *\([0-9][0-9]*\).*/\1/p' 
 
 validate() {
     local path="$1" name="$2"
-    "$PYTHON" - "$path" "$name" "${model_schema:-}" "${table_schema:-}" <<'PY'
+    PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/sidecar" \
+        "$PYTHON" - "$path" "$name" "${model_schema:-}" "${table_schema:-}" <<'PY'
 import json
 import os
 import sys
@@ -211,6 +231,20 @@ if size > SYNC_MAX_BYTES:
 version = doc.get("schema_version")
 if not isinstance(version, int):
     die("no integer schema_version")
+
+
+def service_check():
+    """The service's own load checks, or a refusal when they cannot run."""
+    try:
+        from dmi_nowcast_core.push_thresholds import validate_thresholds
+        from dmi_nowcast_sidecar.push.postprocess import document_problem
+    except ImportError as exc:
+        die(
+            f"cannot run the service's own check ({exc}); set PYTHON to an "
+            "interpreter with the sidecar's packages"
+        )
+    return document_problem, validate_thresholds
+
 
 if name in ("postprocess.json", "postprocess_push.json"):
     # The two model slots serve different targets and each refuses the
@@ -252,16 +286,25 @@ if name in ("postprocess.json", "postprocess_push.json"):
     missing = [lead for lead in leads if str(lead) not in models]
     if missing:
         die(f"leads {missing} have no model")
+    # Everything above is about the header. This loads the document the way
+    # the service will and scores one row with it.
+    with open(path, encoding="utf-8") as fh:
+        problem = service_check()[0](fh.read(), wanted)
+    if problem:
+        die(f"the service would refuse it: {problem}")
+    truth = doc.get("truth")
+    truth = truth.get("kind") if isinstance(truth, dict) else "gauge"
     print(
         f"    schema_version={version} kind={kind} design={design_version} "
-        f"protocol={protocol} target={target}"
+        f"protocol={protocol} target={target} truth={truth}"
     )
     print(
         f"    leads={list(leads)} fitted_at={doc.get('fitted_at_utc') or '?'} "
         f"rows={training.get('rows', '?')} stations={training.get('stations', '?')}"
     )
     if name == "postprocess.json" and (
-        kind.startswith("trees") or design_version != "v1" or protocol != "at-gauge"
+        kind.startswith("trees") or design_version != "v1"
+        or protocol != "at-gauge" or truth != "gauge"
     ):
         print(
             "    note: the nightly refit cannot reproduce this document and "
@@ -302,10 +345,26 @@ elif name == "push_thresholds.json":
         )
     if not picked:
         die("no lead has a usable threshold_pct")
+    problems = service_check()[1](doc)
+    if problems:
+        die("the service would refuse it: " + "; ".join(problems[:3]))
     print(
         f"    schema_version={version} fitted_on={column} "
         f"fallback={doc.get('fallback_threshold_pct', '?')}"
     )
+    owners = doc.get("models")
+    if isinstance(owners, dict):
+        print(
+            f"    belongs to: truth={owners.get('truth')} "
+            f"wet={owners.get('wet_fitted_at_utc')} "
+            f"onset={owners.get('onset_fitted_at_utc')}"
+        )
+        print(
+            "    note: the service keeps the previous table until exactly "
+            "these two models are loaded"
+        )
+    else:
+        print("    belongs to: models fitted on the gauges")
     if column != "p_post_{lead}":
         print(
             "    note: this table was fitted on "
@@ -378,11 +437,12 @@ for file in "${files[@]}"; do
     # ever sees a partial file. docker cp writes it with the HOST file's
     # ownership, which is why the swap below chowns it first.
     run "${SSH[@]}" "docker cp '$staged' '$CONTAINER:$target.tmp'"
-    # The swap, as one remote shell: keep one generation, make the file
+    # The swap, as one remote shell: keep one generation (unless this very
+    # file is already in service, which would push the real one out), make the file
     # readable by the service's uid, then rename. ``mv`` within a
     # directory is a rename, which is atomic — a reader gets the old file
     # or the new one and never half of either.
-    run "${SSH[@]}" "docker exec -u 0 $CONTAINER sh -c 'set -e; cd $DATA_DIR; if [ -f $name ]; then cp -p $name $prev; fi; chown $CONTAINER_UID:$CONTAINER_GID $name.tmp; chmod 0644 $name.tmp; mv $name.tmp $name'"
+    run "${SSH[@]}" "docker exec -u 0 $CONTAINER sh -c 'set -e; cd $DATA_DIR; if [ -f $name ] && ! cmp -s $name $name.tmp; then cp -p $name $prev; fi; chown $CONTAINER_UID:$CONTAINER_GID $name.tmp; chmod 0644 $name.tmp; mv $name.tmp $name'"
     run "${SSH[@]}" "rm -f '$staged'"
     # What is actually there now. The stamp matters: both tables reload on
     # a change of (mtime, size), so this line is the evidence that the

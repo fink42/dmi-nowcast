@@ -16,23 +16,25 @@ it by contract:
 ``f`` is the products' ``downsample_factor``; ``round`` is Python's
 banker's rounding, as it always was in ``/forecast``.
 
-The optional observed-rain grid rides the same pixel. It is not part
-of :class:`~dmi_nowcast_core.national.NationalProducts` (it is an
-observation, not an ensemble reduction) but it is on the same grid by
-construction, so it is sampled here rather than through a second path
-that could drift. The optional deterministic forecast series rides it
-too, for the same reason.
+The OBSERVED rain is the exception. The server knows the exact place, so
+it reads the native field over the 1 km disc around it
+(:func:`~dmi_nowcast_core.radar_truth.rain_at_points`) — the reading the
+models are trained on and the warnings are judged by. The observed-rain
+grid, the same disc centred on the product pixel, is what the browser has
+to use, and the fallback here for a snapshot without the native field. The
+deterministic forecast series rides the product pixel.
 """
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from dmi_nowcast_core.geo import CompositeGeo
 from dmi_nowcast_core.national import NationalProducts
+from dmi_nowcast_core.radar_truth import rain_at_points
 
 
 @dataclass(frozen=True)
@@ -45,9 +47,9 @@ class PointSample:
     the horizon). ``row`` / ``col`` are the product-grid pixel actually
     read, for logging and tests.
 
-    ``observed_mm_h`` is the rain rate measured at the pixel by the newest
-    composite — ``None`` when no observed grid was supplied or the pixel is
-    nodata. It is the only field here that is not a forecast, and it speaks
+    ``observed_mm_h`` is the rain rate measured at the point by the newest
+    composite — ``None`` when no observation was supplied or it is nodata
+    there. It is the only field here that is not a forecast, and it speaks
     for the radar frame, which is 14-24 min old whenever anyone looks.
 
     ``forecast_mm_h`` is the point's DETERMINISTIC rain series, keyed by
@@ -103,13 +105,20 @@ def sample_point(
     *,
     observed_mm_h: np.ndarray | None = None,
     forecast_mm_h: Mapping[int, np.ndarray] | None = None,
+    rain_mm_h: np.ndarray | None = None,
+    pixel_km: float | None = None,
 ) -> PointSample | None:
     """Read every product at the nearest pixel; ``None`` when off coverage.
 
+    ``rain_mm_h`` is the cycle's NATIVE rain field and ``pixel_km`` its
+    pixel size. With both, the sample's ``observed_mm_h`` is the disc
+    around the point itself; only the pixels around it are read.
+
     ``observed_mm_h`` is the cycle's observed-rain grid, on the same
-    product grid. Absent — or a differently-shaped grid, which would mean
-    a caller paired two different reductions — the sample's
-    ``observed_mm_h`` is ``None``: an unknown observation, never a dry one.
+    product grid, read only without a native field. Absent — or a
+    differently-shaped grid, which would mean a caller paired two different
+    reductions — the sample's ``observed_mm_h`` is ``None``: an unknown
+    observation, never a dry one.
 
     ``forecast_mm_h`` maps lead minutes → the cycle's deterministic
     forecast grids, also on the product grid; the sample's
@@ -120,12 +129,15 @@ def sample_point(
     differently is skipped entirely — unknown, never dry — in the same
     spirit as the observed shape check.
     """
-    pixel = product_pixel(products, geo, lat, lon)
+    idx = geo.lonlat_to_grid(lon, lat)
+    pixel = product_pixel_of(products, idx.row, idx.col)
     if pixel is None:
         return None
     row, col = pixel
     observed: float | None = None
-    if (
+    if rain_mm_h is not None and pixel_km is not None:
+        observed = observed_at(rain_mm_h, pixel_km, [idx])[0]
+    elif (
         observed_mm_h is not None
         and observed_mm_h.shape == products.eta_min.shape
     ):
@@ -151,6 +163,23 @@ def sample_point(
     )
 
 
+def observed_at(
+    rain_mm_h: np.ndarray, pixel_km: float, native: Sequence[Any],
+) -> list[float | None]:
+    """Observed rain at each native index (``.row`` / ``.col``), mm/h.
+
+    The one server-side reading of "what the radar saw at this place"; an
+    unknown one is ``None``, never dry.
+    """
+    if not native:
+        return []
+    values = rain_at_points(
+        rain_mm_h, [idx.row for idx in native], [idx.col for idx in native],
+        pixel_km=float(pixel_km),
+    )
+    return [finite_or_none(value) for value in values]
+
+
 def finite_or_none(value: Any) -> float | None:
     """Grid sample → JSON-safe float; NaN/±inf (nodata, off-composite) → None."""
     v = float(value)
@@ -160,6 +189,7 @@ def finite_or_none(value: Any) -> float | None:
 __all__ = [
     "PointSample",
     "finite_or_none",
+    "observed_at",
     "product_pixel",
     "product_pixel_of",
     "sample_point",

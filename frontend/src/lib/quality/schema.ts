@@ -8,6 +8,12 @@
  * against, a window with no events in it, a check that has not run. Null
  * means "not measured", never zero, and the page must say so in words.
  *
+ * `truth` says what every number is held against. `gauge`: DMI's rain gauges
+ * beside the radar, as the comments below describe it. `radar`: the later
+ * radar images over the same places, and nothing else. `reliability.radar` is
+ * then the served model's curve, `reliability.gauge` and `windows.gauge` are
+ * null, and the gauges have one block, `gauge_check`.
+ *
  * Units, once, for all of it:
  *
  *  - Probabilities, rates and scores (`p_rain`, `pod`, `far`, `brier`,
@@ -19,6 +25,8 @@
  *    at the boundary and nowhere else.
  *  - Durations are minutes.
  */
+
+import type { Truth } from '$lib/i18n/truth';
 
 /** Schema version this client was written against. */
 export const QUALITY_SCHEMA_VERSION = 1;
@@ -160,6 +168,8 @@ export interface StationProperties {
 	kind: 'Pluvio' | 'Synop' | string;
 	n_events: number;
 	brier_gauge: number | null;
+	/** The same score against the radar; only in a radar report. */
+	brier_radar?: number | null;
 	warn_pod: number | null;
 	warn_far: number | null;
 	warnings: number;
@@ -189,6 +199,8 @@ export interface VerifiedEvent {
 	eta_min: number;
 	p_rain: number;
 	gauge_onset_utc: string | null;
+	/** When the rain started on the radar; only in a radar report. */
+	radar_onset_utc?: string | null;
 	outcome: 'hit' | 'false_alarm';
 	lead_error_min: number | null;
 }
@@ -223,6 +235,30 @@ export interface QualityMethods {
 		post_threshold_pct?: number;
 	};
 	sources: { radar: string; gauges: string };
+	/** What counts as rain and as a right warning; only in a radar report. */
+	radar_rule?: RadarRule | null;
+}
+
+/** The radar definition, as the numbers the page puts into its sentences. */
+export interface RadarRule {
+	/** Rain rate at or above which it rains, mm/h. */
+	wet_mm_h: number;
+	/** How far around the place the radar is read, km. */
+	radius_km: number;
+	/** Dry minutes before rain counts as starting. */
+	dry_min: number;
+	/** Minutes the rain may come after the promised time. */
+	tolerance_min: number;
+	/** Minutes between radar images. */
+	frame_min: number;
+}
+
+/** How many of the same warnings a rain gauge confirmed. */
+export interface GaugeCheck {
+	/** Warnings a gauge could answer for. */
+	warnings: number;
+	confirmed: number;
+	share: number;
 }
 
 /**
@@ -283,6 +319,8 @@ export interface QualityThresholds {
 
 export interface QualityReport {
 	schema_version: number;
+	/** What the numbers are held against; `gauge` on a report that does not say. */
+	truth: Truth;
 	/** When this document was written — of either kind of build. */
 	generated_at_utc: string;
 	/**
@@ -306,4 +344,6 @@ export interface QualityReport {
 	methods: QualityMethods | null;
 	/** Additive, and null on any producer that has not fitted them yet. */
 	thresholds: QualityThresholds | null;
+	/** Null in a gauge report, and where no gauge could answer. */
+	gauge_check: GaugeCheck | null;
 }

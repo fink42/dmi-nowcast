@@ -21,6 +21,14 @@ for the same reasons:
   all of them mean "not fitted yet", which is the rule the site shipped
   before the fit existed, plus one log line.
 
+One thing does not degrade to the fallback: limits that belong to other
+models. A percent fitted on one model means nothing on another, so when the
+table is told which models are loaded it serves the first file that belongs
+to them, of the table and its ``.prev`` copy (``push_thresholds.limits_match``).
+That lets the limits and the two models arrive in any order. With neither,
+:attr:`ThresholdTable.limits_mismatch` is set, the error is logged, and the
+callers send nothing until a matching file is there.
+
 :meth:`effective` answers with the number *and* where it came from, so the
 subscribe response and the ``push_eval`` log line can both say which rule
 a subscriber is actually on.
@@ -28,15 +36,19 @@ a subscriber is actually on.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any, Callable
 
 import structlog
 
 from dmi_nowcast_core.push_thresholds import (
     DEFAULT_FALLBACK_THRESHOLD_PCT,
+    LoadedModels,
     effective_threshold,
     lead_pick,
+    limits_match,
     load_thresholds,
     onset_rule,
+    previous_path,
 )
 
 _log = structlog.get_logger(__name__)
@@ -62,6 +74,44 @@ def _file_stamp(path: Path) -> tuple[int, int] | None:
     return (stat.st_mtime_ns, stat.st_size)
 
 
+def loaded_models(engine: Any, probability_source: str) -> LoadedModels | None:
+    """The models ``engine`` decides with, for :class:`ThresholdTable`.
+
+    ``None`` until the engine has tried to load them, which is before its
+    first cycle: nothing can be said about a match then. An instance set to
+    decide on the curve uses no model, whatever is loaded.
+    """
+    if probability_source != "postprocess":
+        return LoadedModels()
+    wet = getattr(engine, "postprocess", None)
+    onset = getattr(engine, "onset_postprocess", None)
+    return models_of(wet, onset)
+
+
+def models_of(wet: Any, onset: Any) -> LoadedModels | None:
+    """:class:`LoadedModels` from the two ``PostprocessTable`` slots."""
+    if wet is None or not getattr(wet, "loaded", False):
+        return None
+    return LoadedModels(
+        wet_truth=getattr(wet, "truth_kind", None),
+        wet_fitted_at_utc=getattr(wet, "fitted_at_utc", None),
+        onset_truth=getattr(onset, "truth_kind", None),
+        onset_fitted_at_utc=getattr(onset, "fitted_at_utc", None),
+    )
+
+
+def _usable_leads(doc: Any) -> list[int]:
+    """The leads a document carries a usable pick for."""
+    leads = doc.get("leads") if isinstance(doc, dict) else None
+    if not isinstance(leads, dict):
+        return []
+    return sorted(
+        int(key) for key in leads
+        if isinstance(key, str) and key.isdigit()
+        and lead_pick(doc, key) is not None
+    )
+
+
 class ThresholdTable:
     """The fitted horizon → threshold table, hot-reloaded from one file.
 
@@ -70,10 +120,18 @@ class ThresholdTable:
     nothing.
     """
 
-    def __init__(self, path: Path | str | None) -> None:
+    def __init__(
+        self, path: Path | str | None, *,
+        models: Callable[[], LoadedModels | None] | None = None,
+    ) -> None:
         self.path = None if path is None else Path(path)
+        #: Says which models the limits must belong to; None, or an answer
+        #: of None, means nobody can tell and the file is taken as it is.
+        self._models = models
+        self._for: LoadedModels | None = None
+        self._mismatch = False
         self._doc: dict | None = None
-        self._stamp: tuple[int, int] | None = None
+        self._stamp: tuple | None = None
         self._loaded = False
         self._dirty = False
 
@@ -88,6 +146,12 @@ class ThresholdTable:
     def loaded(self) -> bool:
         """Has a load been attempted at all (successful or not)?"""
         return self._loaded
+
+    @property
+    def limits_mismatch(self) -> bool:
+        """No file here belongs to the loaded models: nothing may be sent
+        on this table (a subscription's own percent still applies)."""
+        return self._mismatch
 
     @property
     def fitted_at_utc(self) -> str | None:
@@ -113,42 +177,72 @@ class ThresholdTable:
     @property
     def leads(self) -> list[int]:
         """The leads the loaded table carries a usable pick for."""
-        if not isinstance(self._doc, dict):
-            return []
-        leads = self._doc.get("leads")
-        if not isinstance(leads, dict):
-            return []
-        out: list[int] = []
-        for key in leads:
-            if isinstance(key, str) and key.isdigit():
-                if lead_pick(self._doc, key) is not None:
-                    out.append(int(key))
-        return sorted(out)
+        return _usable_leads(self._doc)
 
     # -- loading -----------------------------------------------------------
 
     def load(self) -> dict | None:
-        """Read and validate the file. Never raises; logs one line."""
-        self._loaded = True
+        """Read and validate the file. Never raises; logs one line.
+
+        The routes and the fan-out share this table, so the answer is worked
+        out first and swapped in at the end.
+        """
         self._dirty = False
-        self._stamp = None if self.path is None else _file_stamp(self.path)
-        doc = load_thresholds(self.path)
-        self._doc = doc
+        stamp = self._stamps()
+        models = None if self._models is None else self._models()
+        doc, mismatch = self._choose(models)
+        self._doc, self._mismatch = doc, mismatch
+        self._stamp, self._for, self._loaded = stamp, models, True
+        return doc
+
+    def _choose(self, models: LoadedModels | None) -> tuple[dict | None, bool]:
+        """``(document, mismatch)`` for these models; logs one line."""
+        path = self.path
+        doc = load_thresholds(path)
+        if models is not None and not (
+            doc is not None and limits_match(doc, models)
+        ):
+            prev = None if path is None else previous_path(path)
+            older = load_thresholds(prev)
+            if older is not None and limits_match(older, models):
+                _log.warning(
+                    "push_thresholds_previous_in_use",
+                    path=str(prev),
+                    fitted_at=older.get("fitted_at_utc"),
+                    note="the newer table is missing or belongs to other models",
+                )
+                return older, False
+            if doc is not None or not limits_match({}, models):
+                _log.error(
+                    "push_thresholds_mismatch",
+                    path=None if path is None else str(path),
+                    limits_fitted_at=None if doc is None else doc.get("fitted_at_utc"),
+                    limits_models=None if doc is None else doc.get("models"),
+                    wet_truth=models.wet_truth,
+                    wet_fitted_at=models.wet_fitted_at_utc,
+                    onset_truth=models.onset_truth,
+                    onset_fitted_at=models.onset_fitted_at_utc,
+                    note="no limits belong to the loaded models; no rain-start "
+                         "notifications until they do",
+                )
+                return None, True
+            # No table at all, and models from before tables named theirs:
+            # the shipped fallback, as ever.
         if doc is None:
             _log.info(
                 "push_thresholds_missing",
-                path=None if self.path is None else str(self.path),
+                path=None if path is None else str(path),
                 fallback_threshold_pct=DEFAULT_FALLBACK_THRESHOLD_PCT,
             )
         else:
             _log.info(
                 "push_thresholds_loaded",
-                path=str(self.path),
-                leads=self.leads,
-                fitted_at=self.fitted_at_utc,
-                fallback_threshold_pct=self.fallback_threshold_pct,
+                path=str(path),
+                leads=_usable_leads(doc),
+                fitted_at=doc.get("fitted_at_utc"),
+                fallback_threshold_pct=doc.get("fallback_threshold_pct"),
             )
-        return doc
+        return doc, False
 
     def note_changed(self) -> None:
         """Ask for a re-read at the next :meth:`maybe_reload`.
@@ -160,20 +254,34 @@ class ThresholdTable:
         """
         self._dirty = True
 
-    def maybe_reload(self) -> bool:
-        """Re-read when the file moved (or a writer asked). True if it did.
-
-        One ``stat`` per call, a JSON parse only when the stamp changed.
-        """
+    def _stamps(self) -> tuple | None:
+        """The files whose change means a re-read: the table, and its
+        previous copy when that one may have to answer."""
         if self.path is None:
-            if not self._loaded:
+            return None
+        if self._models is None:
+            return (_file_stamp(self.path),)
+        return (_file_stamp(self.path), _file_stamp(previous_path(self.path)))
+
+    def maybe_reload(self) -> bool:
+        """Re-read when a file moved, the loaded models changed, or a
+        writer asked. True if it did.
+
+        A ``stat`` or two per call, a JSON parse only when something changed.
+        """
+        models = None if self._models is None else self._models()
+        if self.path is None:
+            if not self._loaded or models != self._for:
                 self.load()
                 return True
             return False
-        stamp = _file_stamp(self.path)
-        if self._loaded and not self._dirty and stamp == self._stamp:
+        stamp = self._stamps()
+        if (
+            self._loaded and not self._dirty
+            and stamp == self._stamp and models == self._for
+        ):
             return False
-        if self._loaded:
+        if self._loaded and stamp != self._stamp:
             _log.info(
                 "push_thresholds_changed_on_disk",
                 path=str(self.path),
@@ -253,4 +361,4 @@ class ThresholdTable:
         return out
 
 
-__all__ = ["ThresholdTable"]
+__all__ = ["ThresholdTable", "loaded_models", "models_of"]

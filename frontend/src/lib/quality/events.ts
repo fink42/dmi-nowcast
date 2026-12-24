@@ -38,6 +38,8 @@ export function eventRows(
 	if (!events) return [];
 	return events.map((event) => {
 		const hit = event.outcome === 'hit';
+		// One of the two, by the report's truth: when the rain started.
+		const onset = event.radar_onset_utc ?? event.gauge_onset_utc;
 		const minutes = event.lead_error_min;
 		const error =
 			minutes === null
@@ -56,8 +58,8 @@ export function eventRows(
 				t.quality.percent(Math.round(event.p_rain * 100))
 			),
 			happened:
-				hit && event.gauge_onset_utc !== null
-					? t.quality.events.onset(clockTime(event.gauge_onset_utc, locale))
+				hit && onset !== null
+					? t.quality.events.onset(clockTime(onset, locale))
 					: t.quality.events.noRain,
 			error,
 			hit

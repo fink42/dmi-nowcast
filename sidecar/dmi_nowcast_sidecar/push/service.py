@@ -91,7 +91,7 @@ from .engine import Observation, QuietHours, Rules, SubState
 from .messages import all_clear_payload, rain_incoming_payload, test_payload
 from .paths import resolved_thresholds_path
 from .store import PushStore, Subscription, sub_id
-from .thresholds import ThresholdTable
+from .thresholds import ThresholdTable, loaded_models
 
 _log = structlog.get_logger(__name__)
 
@@ -120,6 +120,7 @@ class PushService:
         #: script still reads the same file the deployment does.
         self.thresholds = thresholds if thresholds is not None else ThresholdTable(
             resolved_thresholds_path(config),
+            models=lambda: loaded_models(engine, config.push.probability_source),
         )
         self._last_evaluated_radar_ts: datetime | None = None
         self._last_fanout: dict | None = None
@@ -201,6 +202,10 @@ class PushService:
             # Deterministic forecast series — carried for the evaluation
             # log only; it changes no decision.
             getattr(latest, "forecast_mm_h", None),
+            # The native field: "is it raining there" is read at the
+            # subscriber's own place, not at the nearest product pixel.
+            getattr(latest, "rain_mm_h", None),
+            getattr(latest, "pixel_km", None),
         )
         self._last_evaluated_radar_ts = radar_ts
         self._last_fanout = summary
@@ -254,6 +259,8 @@ class PushService:
         now_utc: datetime,
         observed_mm_h: Any = None,
         forecast_mm_h: Any = None,
+        rain_mm_h: Any = None,
+        pixel_km: float | None = None,
     ) -> dict:
         """Decide for every subscription, persist, then fan out. Blocking.
 
@@ -276,6 +283,10 @@ class PushService:
         #: Observations on a lead with the onset AND rule (S11) that had no
         #: ``p_onset`` and were judged on the single threshold instead.
         onset_fallbacks = 0
+        #: Subscriptions left alone because no limits belong to the loaded
+        #: models. One with its own percent is still decided.
+        no_limits = 0
+        mismatch = False
         actions: dict[str, int] = {}
         counts: dict[str, int] = {}
 
@@ -291,13 +302,21 @@ class PushService:
             post = self._postprocess_for(radar_ts)
             subs = self.store.list()
             rules = self._rules()
+            mismatch = bool(getattr(self.thresholds, "limits_mismatch", False))
 
             for sub in subs:
+                if mismatch and sub.threshold_pct is None:
+                    # No rule is no observation: no warning, and nothing
+                    # retracted or re-armed on a percent from other models.
+                    no_limits += 1
+                    continue
                 try:
                     sample = sample_point(
                         products, geo, sub.lat, sub.lon,
                         observed_mm_h=observed_mm_h,
                         forecast_mm_h=forecast_mm_h,
+                        rain_mm_h=rain_mm_h,
+                        pixel_km=pixel_km,
                     )
                     series = sample.forecast_mm_h if sample else None
                     # S11: the onset AND rule, for a lead whose fitted row
@@ -525,6 +544,8 @@ class PushService:
             # S11: onset-rule observations judged on the single threshold
             # because the onset model had nothing to say for them.
             "onset_rule_fallbacks": onset_fallbacks,
+            "limits_mismatch": mismatch,
+            "skipped_no_limits": no_limits,
             "subscriptions": len(subs),
             "notified": notified_count,
             # Silent retractions queued this cycle, beside the warnings;

@@ -18,6 +18,7 @@ import { clockTime } from '$lib/format';
 import type { Catalog, Locale } from '$lib/i18n';
 import { localDateTime } from './dates';
 import type {
+	GaugeCheck,
 	HeadlineWarnings,
 	PersistenceMargin,
 	QualityHeadline,
@@ -202,6 +203,20 @@ export function warningsCard(
 
 	return { segments: emphasise(sentence, tokens), detail, measured: true };
 }
+
+/** "Rain gauges on the ground confirmed 312 of 1,150 notifications (27%)." */
+export const gaugeCheckLine = (
+	t: Catalog,
+	locale: Locale,
+	check: GaugeCheck | null
+): string | null =>
+	check === null
+		? null
+		: t.quality.gaugeCheck(
+				countText(check.confirmed, locale),
+				countText(check.warnings, locale),
+				fractionText(t, check.share)
+			);
 
 /**
  * "At +10 min we beat 'assume nothing moves' by 6 points of CSI."

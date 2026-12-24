@@ -53,6 +53,7 @@ import structlog
 
 from dmi_nowcast_core import postprocess as core_postprocess
 from dmi_nowcast_core.postprocess import PostprocessModel
+from dmi_nowcast_core.warning_score import MODEL_ONSET_COLUMN, MODEL_WET_COLUMN
 
 _log = structlog.get_logger(__name__)
 
@@ -126,7 +127,11 @@ def _structural_problem(model: PostprocessModel) -> str | None:
     The protocol is checked too, and for the same reason: a value this
     build does not recognise would be served as if it were ``at-gauge``,
     which for a future masked protocol means serving a model rows it was
-    never fitted on. Refusing is the safe direction.
+    never fitted on. Refusing is the safe direction. So is an unknown
+    ``truth``, for the limits are paired with the model by it.
+
+    Last, ``serving_problem``: the document's own design must rebuild the
+    fitted columns, and the model must score one made-up row.
     """
     width = len(model.feature_names)
     if width == 0:
@@ -135,6 +140,11 @@ def _structural_problem(model: PostprocessModel) -> str | None:
         return (
             f"protocol {model.protocol!r} is not one this build knows "
             f"({', '.join(core_postprocess.PROTOCOLS)})"
+        )
+    if model.truth_kind not in core_postprocess.TRUTH_KINDS:
+        return (
+            f"truth {model.truth_kind!r} is not one this build knows "
+            f"({', '.join(core_postprocess.TRUTH_KINDS)})"
         )
     if not model.is_trees:
         for half, values in (
@@ -153,7 +163,7 @@ def _structural_problem(model: PostprocessModel) -> str | None:
                 f"lead {int(lead)} was fitted on {expected} column(s) but "
                 f"the design names {width}"
             )
-    return None
+    return core_postprocess.serving_problem(model)
 
 
 def document_problem(text: str, target: str) -> str | None:
@@ -227,6 +237,17 @@ class PostprocessTable:
         if self._model is None:
             return None
         return self._model.fitted_at_utc or None
+
+    @property
+    def truth(self) -> Mapping[str, Any] | None:
+        """The loaded model's ``truth`` header block; None without one."""
+        return None if self._model is None else self._model.truth
+
+    @property
+    def truth_kind(self) -> str | None:
+        """``"radar"`` / ``"gauge"``: what the loaded model was fitted
+        against; None without a model."""
+        return None if self._model is None else self._model.truth_kind
 
     @property
     def leads(self) -> list[int]:
@@ -372,6 +393,8 @@ class PostprocessTable:
             # gauge onset inside the scorer's window. Logged only: the
             # serving path does not branch on it.
             target=model.target,
+            # What its outcomes were read from; the push limits must agree.
+            truth=model.truth_kind,
             masks_own_gauge=model.masks_own_gauge,
             columns=len(model.feature_names),
         )
@@ -594,6 +617,12 @@ class CyclePostprocess:
     #: lead → P(rain STARTS within the lead) per point, from the push-only
     #: onset model on the SAME design rows (S11). Empty without that model.
     p_onset: dict[int, tuple[float | None, ...]] = field(default_factory=dict)
+    #: ``fitted_at_utc`` of the model that produced ``p_onset``; None when
+    #: it is empty.
+    onset_fitted_at_utc: str | None = None
+    #: What the model behind ``p_post`` was fitted against, ``"radar"`` or
+    #: ``"gauge"``; None when ``p_post`` is empty.
+    truth: str | None = None
     #: Review R4a: ``{design column: NaN cells}`` this cycle's table handed
     #: the display model in columns it never saw a NaN in
     #: (:attr:`PostprocessTable.nan_blind_columns`), non-zero only — a
@@ -658,8 +687,8 @@ class CyclePostprocess:
 
         The feature columns plus ``p_post_<lead>`` — exactly what
         ``station_eval`` appends to a decision row so the nightly fit sees
-        live rows on the same footing as the replay's. Empty for a point
-        the cycle did not serve.
+        live rows on the same footing as the replay's — and which models
+        wrote the probabilities. Empty for a point the cycle did not serve.
         """
         index = self.index_of(lat, lon)
         if index is None:
@@ -671,6 +700,8 @@ class CyclePostprocess:
             out[core_postprocess.ONSET_COLUMN_TEMPLATE.format(lead=lead)] = (
                 values[index]
             )
+        out[MODEL_WET_COLUMN] = self.fitted_at_utc
+        out[MODEL_ONSET_COLUMN] = self.onset_fitted_at_utc
         return out
 
 
@@ -726,6 +757,8 @@ def build_cycle_postprocess(
     p_post: dict[int, tuple[float | None, ...]] = {}
     p_onset: dict[int, tuple[float | None, ...]] = {}
     fitted_at: str | None = None
+    onset_fitted_at: str | None = None
+    truth: str | None = None
     blind_nan: dict[str, int] = {}
     onset_blind_nan: dict[str, int] = {}
     onset_active = onset_table is not None and onset_table.active
@@ -748,11 +781,14 @@ def build_cycle_postprocess(
             p_post = scored(table)
             if p_post:
                 fitted_at = table.fitted_at_utc
+                truth = table.truth_kind
             blind_nan = table.blind_nan_counts(columns)
         if onset_active:
             # The push-only onset model on the same design columns: one
             # extra predict per cycle, no new feature.
             p_onset = scored(onset_table)  # type: ignore[arg-type]
+            if p_onset:
+                onset_fitted_at = onset_table.fitted_at_utc  # type: ignore[union-attr]
             onset_blind_nan = onset_table.blind_nan_counts(  # type: ignore[union-attr]
                 columns,
             )
@@ -764,6 +800,8 @@ def build_cycle_postprocess(
         p_post=p_post,
         fitted_at_utc=fitted_at,
         p_onset=p_onset,
+        onset_fitted_at_utc=onset_fitted_at,
+        truth=truth,
         blind_nan=blind_nan,
         onset_blind_nan=onset_blind_nan,
     )

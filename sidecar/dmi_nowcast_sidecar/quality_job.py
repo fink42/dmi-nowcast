@@ -66,6 +66,13 @@ table (``push.thresholds.ThresholdTable.note_changed``). A child process
 cannot reach into the parent's objects, and it does not need to — the
 file is on disk by then.
 
+Which truth the document is held against is not a setting. The job reads it
+off the served model files (:mod:`dmi_nowcast_sidecar.served_models`)
+after any refit, and hands it to every step. A live refresh over a report
+with the other truth fails, and so does a build while the two models or
+the limits do not belong together: the old, complete report stays up until
+a full build of the new kind replaces it.
+
 Failure policy, unchanged from the in-process version: a missing input
 nulls its section, a failed fit leaves the table already in service
 exactly where it was, and a failed build leaves the previous report
@@ -344,6 +351,34 @@ def read_previous(path: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _radar_limits(path: Any) -> str | None:
+    """Says so when the limits file at ``path`` belongs to radar models."""
+    from dmi_nowcast_core.push_thresholds import TRUTH_RADAR, limits_truth
+
+    if path in (None, ""):
+        return None
+    try:
+        # Not ``load_thresholds``: a file with a flaw in it is still radar's.
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if limits_truth(doc) != TRUTH_RADAR:
+        return None
+    return f"served table {path} belongs to models fitted on the radar"
+
+
+def _radar_model(path: Any) -> str | None:
+    """Says so when the model file at ``path`` was fitted on the radar."""
+    from dmi_nowcast_core.postprocess import TRUTH_RADAR
+
+    from .postprocess_fit import describe_served_model
+
+    served = None if path in (None, "") else describe_served_model(Path(path))
+    if served is None or served.truth != TRUTH_RADAR:
+        return None
+    return f"served model {path} was fitted on the radar"
+
+
 def run_threshold_fit(
     fit: dict,
     *,
@@ -368,6 +403,15 @@ def run_threshold_fit(
     from .threshold_sweep import SweepError, run_fit
 
     out = Path(fit["thresholds_out"])
+    # The sweep fits on the gauges. It must neither replace limits fitted
+    # on the radar nor fit new ones for a model that was.
+    model_path = (fit.get("options") or {}).get("postprocess_model")
+    reason = _radar_limits(out) or _radar_model(model_path)
+    if reason:
+        reason += "; the nightly sweep fits on the gauges only — left in place"
+        if log:
+            log(f"threshold_refit_skipped_radar_truth: {reason}")
+        return {"thresholds_skipped": reason}
     # S11: the sweep only knows single-threshold fitting. A served table
     # that puts any lead on the onset AND rule was installed by hand from
     # the combined-rule study; overwriting it would silently drop the rule.
@@ -426,6 +470,7 @@ def run_postprocess_fit(
     fit: dict,
     *,
     fitter: Callable[[Any], dict] | None = None,
+    limits_path: Any = None,
     log: Callable[[str], None] | None = None,
 ) -> dict:
     """Refit the gauge-trained post-processing model and publish it.
@@ -451,6 +496,10 @@ def run_postprocess_fit(
     which is what makes installing an offline artefact a complete
     operation rather than a change that survives until 03:40.
 
+    ``limits_path`` is the served limits table. When it belongs to radar
+    models nothing is written, even with no readable model at ``out``: a
+    gauge model there would answer beside radar limits.
+
     Never raises. No rows, no features, no gauge truth, a model that will
     not converge: each leaves the model already in service exactly where
     it was, which is the failure policy of every other step here.
@@ -469,7 +518,9 @@ def run_postprocess_fit(
         # Either half of the job config may carry it: the step's own block
         # (what a hand-written config says) or the options the parent built.
         hold = hold or bool(options.hold)
-        reason = refit_skip_reason(out, options, hold=hold)
+        reason = refit_skip_reason(out, options, hold=hold) or _radar_limits(
+            limits_path,
+        )
         if reason is not None:
             if log:
                 event = (
@@ -547,14 +598,66 @@ def keep_previous(
     return target
 
 
+def served_models_of(
+    config: dict, *, log: Callable[[str], None] | None = None,
+) -> tuple[Any, str]:
+    """``(models, truth)`` behind this job, from the paths its steps carry.
+
+    A deployment that decides on the curve serves no model, and its report
+    is a gauge report. An unreadable model file is not fatal to one either,
+    as it never was; but a radar report must not be replaced by a gauge one
+    because of a bad file, so then the error stands and the report on disk
+    stays.
+    """
+    from dmi_nowcast_core.push_thresholds import LoadedModels
+    from dmi_nowcast_core.quality_report import (
+        TRUTH_GAUGE,
+        TRUTH_RADAR,
+        report_truth,
+    )
+
+    from .served_models import (
+        ServedModelsError,
+        read_served_models,
+        served_truth,
+    )
+
+    served = (config.get("served_rule") or {}).get("options") or {}
+    gauge = (config.get("gauge_reliability") or {}).get("options") or {}
+    wet = onset = None
+    if served:
+        if served.get("probability_source") == "postprocess":
+            wet, onset = served.get("postprocess_model"), served.get("onset_model")
+    elif gauge.get("probability_column"):
+        wet = gauge.get("postprocess_model")
+    try:
+        models = read_served_models(wet, onset)
+    except ServedModelsError as exc:
+        try:
+            on_disk = read_previous(Path(config["quality"]["out_json"]))
+        except ValueError:
+            on_disk = {}
+        if report_truth(on_disk) == TRUTH_RADAR:
+            raise
+        if log:
+            log(f"served models: {exc}; a gauge report, as before")
+        return LoadedModels(), TRUTH_GAUGE
+    truth = served_truth(models)
+    if log:
+        log(f"served models: held against the {truth}")
+    return models, truth
+
+
 def run_gauge_reliability(
     block: dict,
     *,
+    truth: str = "gauge",
     scorer: Callable[[Any], dict | None] | None = None,
     log: Callable[[str], None] | None = None,
 ) -> dict | None:
-    """The page's gauge curve, scored on the decision rows. ``None`` on any
-    failure, which the builder reads as "fall back to the station corpus".
+    """The page's reliability curve, scored on the decision rows. ``None`` on
+    any failure, which the builder reads as "fall back to the station
+    corpus" (gauge truth) or "not measured" (radar truth).
 
     Deliberately total. This is one section of a document whose whole
     premise is that a missing input nulls its own section and nothing
@@ -562,7 +665,10 @@ def run_gauge_reliability(
     take the scoreboard, the station map and the freshness stamps down
     with it for the sake of one diagram.
     """
-    options = gauge_reliability_options_from_json(block.get("options") or {})
+    options = dataclasses.replace(
+        gauge_reliability_options_from_json(block.get("options") or {}),
+        truth=truth,
+    )
     score = scorer
     if score is None:
         from .gauge_reliability import gauge_reliability_from_decisions
@@ -617,6 +723,7 @@ def build_served_rule_decider(
             return None
         options = dataclasses.replace(
             options, coverage_gap_min=int(inputs.coverage_gap_min),
+            truth=inputs.truth,
         )
         return ServedRuleDecider(options, log=log)
     except Exception as exc:  # noqa: BLE001 — one section, not the build
@@ -661,6 +768,8 @@ def run_job(
         validate_report,
     )
 
+    from .served_models import limits_path
+
     build = builder or build_quality_report
     render = renderer or render_markdown
     quality = config["quality"]
@@ -680,11 +789,19 @@ def run_job(
     post = config.get("fit_postprocess") or {}
     if post.get("enabled") and not live_only:
         fit_summary.update(
-            run_postprocess_fit(post, fitter=postprocess_fitter, log=log),
+            run_postprocess_fit(
+                post, fitter=postprocess_fitter,
+                limits_path=(config.get("fit") or {}).get("thresholds_out"),
+                log=log,
+            ),
         )
     fit = config.get("fit") or {}
     if fit.get("enabled") and not live_only:
         fit_summary.update(run_threshold_fit(fit, fitter=fitter, log=log))
+
+    # What the page is held against, read off the files the service serves
+    # from — after the refit, so it is tonight's model that says it.
+    models, truth = served_models_of(config, log=log)
 
     # The page's gauge reliability curve, scored on the probability the
     # site serves rather than on the station corpus's curve (Phase H).
@@ -693,9 +810,24 @@ def run_job(
     gauge_block: dict | None = None
     gauge = config.get("gauge_reliability") or {}
     if gauge.get("enabled") and not live_only:
-        gauge_block = run_gauge_reliability(gauge, scorer=gauge_scorer, log=log)
+        gauge_block = run_gauge_reliability(
+            gauge, truth=truth, scorer=gauge_scorer, log=log,
+        )
 
     inputs = inputs_from_json(quality.get("inputs") or {})
+    # The limits the service is on with these models, and the same file for
+    # the page's table and for the rule the scoreboard is re-decided under.
+    served = dict(config.get("served_rule") or {})
+    if served.get("enabled"):
+        options = dict(served.get("options") or {})
+        limits = limits_path(_as_path(options.get("thresholds_path")), models)
+        if limits != _as_path(options.get("thresholds_path")):
+            options["thresholds_path"] = str(limits)
+            inputs = dataclasses.replace(inputs, thresholds_path=limits)
+            served["options"] = options
+            if log:
+                log(f"limits: {limits} belongs to the served models")
+    inputs = dataclasses.replace(inputs, truth=truth)
 
     # The warning scoreboard, re-decided under the rule the push service
     # actually runs. Unlike every other step here it runs on BOTH
@@ -703,9 +835,7 @@ def run_job(
     # are precisely what a live refresh rebuilds, so a refresh that
     # skipped this would publish the stored 40 % actions over the nightly
     # build's served-rule ones an hour later.
-    decider = build_served_rule_decider(
-        config.get("served_rule") or {}, inputs, log=log,
-    )
+    decider = build_served_rule_decider(served, inputs, log=log)
     if decider is not None:
         inputs = dataclasses.replace(
             inputs,
@@ -724,7 +854,9 @@ def run_job(
         # Passed only when there IS one: an injected test builder takes
         # the inputs and nothing else, and a keyword it never asked for
         # would be a TypeError rather than a fallback.
-        report = build(inputs, gauge_reliability=gauge_block)
+        report = build(
+            inputs, **{f"{truth}_reliability": gauge_block},
+        )
     else:
         report = build(inputs)
     problems = validate_report(report)
@@ -750,6 +882,8 @@ def run_job(
         # Which half of the document this run rebuilt. Additive: a reader
         # that does not know the key sees the same summary it always did.
         "mode": "live" if live_only else "full",
+        # Additive: what the document is held against.
+        "truth": truth,
         "path": str(path),
         "bytes": len(payload.encode("utf-8")),
         "sections": [
@@ -907,6 +1041,7 @@ __all__ = [
     "run_job",
     "run_postprocess_fit",
     "run_threshold_fit",
+    "served_models_of",
     "served_rule_options_from_json",
     "served_rule_options_to_json",
     "sweep_options_from_json",

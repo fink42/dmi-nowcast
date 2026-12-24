@@ -380,7 +380,7 @@ def write_national_artifacts(
         )
 
     # --- deterministic forecast rain on the product grid → grayscale PNGs --
-    # Same reduction as ``observed_mm_h`` (block p90 over the native field),
+    # Same reduction as ``observed_mm_h`` (1 km disc p90 over the native field),
     # so lead L reads at the very pixel ``eta_min`` and ``observed_mm_h``
     # read at. Lead 0 is the advected-to-NOW field: the newest composite is
     # 14-24 min old whenever a viewer looks, so "is it raining here now"

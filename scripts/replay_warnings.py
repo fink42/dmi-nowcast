@@ -24,8 +24,9 @@ parts that only serve pixels to a browser:
 4. ``national_products`` at ``--frame-age-min``, then the same isotonic
    national curves the service serves (``--national-curves``) — the
    decision reads the CALIBRATED probability or it is not the live rule;
-5. ``observed_rain_grid`` for the observed arm of "already raining", and
-   the lead-0 deterministic field (the newest composite advected to
+5. the newest composite's native field for the observed arm of "already
+   raining" (the 1 km disc around the station), and ``observed_rain_grid``
+   over the lead-0 deterministic field (the newest composite advected to
    ``radar_ts + frame_age``) for ``forecast_now_mm_h``;
 6. ``sample_point`` per station — the same sampler ``/forecast`` and the
    push service use, so a replayed warning reads the same pixel a real
@@ -150,7 +151,7 @@ Definitions, also written to ``summary.json`` under ``run.features``:
     beat.
 ``obs_max_5km_mm_h``
     Max observed rain rate within 5 km of the station on the native grid.
-    (The block-p90 observation at the station's own product pixel is
+    (The p90 observation over the 1 km disc around the station is
     already the schema's ``observed_mm_h``, and is not duplicated.)
 ``up_max_20km_mm_h`` / ``up_max_40km_mm_h`` / ``up_dist_km`` /
 ``up_wet_frac_40km``
@@ -1010,9 +1011,6 @@ def sample_frame(
             for lead in products.leads_min
         })
 
-    observed_grid = observed_rain_grid(
-        rain_now, downsample_factor=settings.downsample_factor,
-    )
     # Lead 0 of the deterministic series: the newest composite advected to
     # generated_at. The live cycle computes the whole series for its
     # overlays; a point decision only ever reads lead 0.
@@ -1024,6 +1022,7 @@ def sample_frame(
     forecast_grids = {
         0: observed_rain_grid(
             forecast_now_field, downsample_factor=settings.downsample_factor,
+            pixel_km=float(now.xscale_m) / 1000.0,
         )
     }
 
@@ -1077,8 +1076,10 @@ def sample_frame(
     for index, point in enumerate(points):
         sample = sample_point(
             products, geo, point.lat, point.lon,
-            observed_mm_h=observed_grid,
             forecast_mm_h=forecast_grids,
+            # The disc around the station itself, as the live cycle reads it.
+            rain_mm_h=rain_now,
+            pixel_km=float(now.xscale_m) / 1000.0,
         )
         series = sample.forecast_mm_h if sample else None
         row: dict[str, Any] = {

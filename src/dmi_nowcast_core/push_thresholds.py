@@ -42,6 +42,19 @@ refusal to warn — ``fallback_threshold_pct`` is the rule shipping today,
 and a horizon nobody has fitted yet behaves exactly as the site behaved
 before the fit existed.
 
+**The models the limits belong to (optional).** A percent only means
+something on the probabilities it was fitted on, so a document may name its
+two models::
+
+    "models": {"truth": "radar",
+               "wet_fitted_at_utc": "2026-12-28T10:00:00+00:00",
+               "onset_fitted_at_utc": "2026-12-28T11:00:00+00:00"}
+
+A document without the block belongs to models without a ``truth`` header
+(the gauge-fitted ones) and to no others. :func:`limits_match` is the one
+test; the service serves the first file that passes it, of the table and
+its ``.prev`` copy, so limits and models may arrive in either order.
+
 **A lead with too little evidence is marked, not guessed.**
 ``insufficient`` is true when the sweep saw fewer than
 ``objective.min_warnings`` scored warnings across the whole threshold grid
@@ -67,7 +80,8 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -87,11 +101,22 @@ __all__ = [
     "effective_threshold",
     "onset_rule",
     "carries_onset_rule",
+    "LoadedModels",
+    "limits_match",
+    "limits_truth",
+    "previous_path",
     "load_thresholds",
 ]
 
 #: The version the sidecar and the sweep agree on.
 SCHEMA_VERSION = 1
+
+#: What the models behind a document may have been fitted against. The same
+#: two words as ``postprocess.TRUTH_KINDS``, restated so this module stays
+#: free of numpy.
+TRUTH_GAUGE = "gauge"
+TRUTH_RADAR = "radar"
+TRUTH_KINDS: tuple[str, ...] = (TRUTH_GAUGE, TRUTH_RADAR)
 
 #: The rule shipping before any fit existed, and the answer for every lead
 #: the table cannot speak for.
@@ -272,7 +297,33 @@ def validate_thresholds(doc: Any) -> list[str]:
         problems.append("leads: expected an object keyed by lead minutes")
         return problems
     problems.extend(validate_leads_table(leads))
+    if doc.get("models") is not None:
+        _check_models(doc, problems)
     return problems
+
+
+def _check_models(doc: Mapping[str, Any], problems: list[str]) -> None:
+    """The ``models`` block: a known truth, and the fit time of each model.
+
+    ``onset_fitted_at_utc`` may be null only when no lead uses the onset
+    model.
+    """
+    block = doc["models"]
+    if not isinstance(block, dict):
+        problems.append(f"models: expected an object, got {type(block).__name__}")
+        return
+    if block.get("truth") not in TRUTH_KINDS:
+        problems.append(f"models.truth: expected one of {', '.join(TRUTH_KINDS)}")
+    if not _is_iso(block.get("wet_fitted_at_utc")):
+        problems.append("models.wet_fitted_at_utc: missing or not an ISO timestamp")
+    onset = block.get("onset_fitted_at_utc")
+    if onset is None:
+        if carries_onset_rule(doc):
+            problems.append(
+                "models.onset_fitted_at_utc: missing, but a lead uses the onset rule"
+            )
+    elif not _is_iso(onset):
+        problems.append("models.onset_fitted_at_utc: not an ISO timestamp")
 
 
 def validate_leads_table(leads: Mapping[str, Any], where: str = "leads") -> list[str]:
@@ -432,6 +483,70 @@ def effective_threshold(doc: Any, lead_min: Any) -> int:
 
     pick = lead_pick(doc, lead_min)
     return fallback if pick is None else pick
+
+
+@dataclass(frozen=True)
+class LoadedModels:
+    """The two models a service has loaded, as the limits name them.
+
+    A truth of None is "no such model loaded"; a model without a ``truth``
+    header is ``"gauge"``.
+    """
+
+    wet_truth: str | None = None
+    wet_fitted_at_utc: str | None = None
+    onset_truth: str | None = None
+    onset_fitted_at_utc: str | None = None
+
+
+def limits_truth(doc: Any) -> str:
+    """The truth of the models a document belongs to; no block, the gauges."""
+    block = doc.get("models") if isinstance(doc, dict) else None
+    if not isinstance(block, dict):
+        return TRUTH_GAUGE
+    return str(block.get("truth") or TRUTH_GAUGE)
+
+
+def _same_instant(a: Any, b: Any) -> bool:
+    if not (_is_iso(a) and _is_iso(b)):
+        return False
+
+    def utc(value: str) -> datetime:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+    return utc(a) == utc(b)
+
+
+def limits_match(doc: Any, models: LoadedModels) -> bool:
+    """Do these limits belong to the loaded models?
+
+    Without a ``models`` block: yes when no loaded model has a ``truth``
+    header other than the gauges'. With it: the truth and the fit time of
+    each model must be the loaded one's. ``onset_fitted_at_utc`` null means
+    the limits do not use the onset model, which then does not matter.
+    """
+    if not isinstance(doc, dict):
+        return False
+    block = doc.get("models")
+    if not isinstance(block, dict):
+        return {models.wet_truth, models.onset_truth} <= {None, TRUTH_GAUGE}
+    truth = limits_truth(doc)
+    if models.wet_truth != truth or not _same_instant(
+        block.get("wet_fitted_at_utc"), models.wet_fitted_at_utc,
+    ):
+        return False
+    onset = block.get("onset_fitted_at_utc")
+    return onset is None or (
+        models.onset_truth == truth
+        and _same_instant(onset, models.onset_fitted_at_utc)
+    )
+
+
+def previous_path(path: Path | str) -> Path:
+    """Where the generation before ``path`` is kept: ``<stem>.prev<suffix>``."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}.prev{path.suffix}")
 
 
 def load_thresholds(path: Path | str | None) -> dict | None:

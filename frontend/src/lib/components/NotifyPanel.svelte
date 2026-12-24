@@ -10,7 +10,7 @@
 	 * line, because a button that silently does nothing is worse than a
 	 * sentence explaining why there is no button.
 	 */
-	import { locale, t } from '$lib/i18n';
+	import { forTruth, locale, t } from '$lib/i18n';
 	import { nowcast } from '$lib/nowcast/store.svelte';
 	import { defaultPrefs, type PushPrefs } from '$lib/push/prefs';
 	import { push } from '$lib/push/store.svelte';
@@ -33,6 +33,9 @@
 			(Math.abs(stored.lat - point.lat) > SAME_POINT_DEG ||
 				Math.abs(stored.lon - point.lon) > SAME_POINT_DEG)
 	);
+
+	/** The wording follows what the served models were fitted against. */
+	const c = $derived(forTruth(t(), point?.forecast?.servedTruth ?? 'gauge'));
 
 	let showForm = $state(false);
 	/** The preferences being edited. */
@@ -69,7 +72,7 @@
 
 	/** The quiet fact under the selector: what the horizon on screen warns at. */
 	const fact = $derived(
-		thresholdFact(t(), locale(), options, selectedLead, draft.thresholdPct)
+		thresholdFact(c, locale(), options, selectedLead, draft.thresholdPct)
 	);
 
 	/**
@@ -151,7 +154,7 @@
 		{:else if stored}
 			<p class="summary" aria-live="polite">
 				{#if storedOnsetRule}
-					{t().push.summaryOnset(
+					{c.push.summaryOnset(
 						t().panel.coordinates(stored.lat, stored.lon),
 						stored.prefs.leadMin,
 						storedOnsetRule.onsetPct,

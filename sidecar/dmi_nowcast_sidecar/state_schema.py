@@ -195,10 +195,10 @@ class ForecastPointLead(BaseModel):
     """
     lead_min: int
     p_rain: float | None
-    # The GAUGE-TRAINED post-processed probability at the same pixel
-    # (Phase H, H-P): the share of the model's belief that rain reaches
-    # this point within the lead, fitted on what DMI's rain gauges
-    # recorded rather than on what the radar composite did. This is the
+    # The post-processed probability at the same pixel (Phase H, H-P): the
+    # share of the model's belief that rain reaches this point within the
+    # lead. The response's ``served_truth`` says what it was fitted on:
+    # rain at DMI's gauges, or rain on the radar at the place. This is the
     # number the website's panel shows and the push rule decides on.
     #
     # Additive, and ``p_rain`` above is untouched — it stays the
@@ -213,8 +213,8 @@ class ForecastPointRain(BaseModel):
     """One lead of the point's DETERMINISTIC rain series in ``GET /forecast``.
 
     The advected rain rate at the queried pixel, reduced onto the product
-    grid with the same block-p90 as ``observed_mm_h`` — so this series, the
-    observation and the ETA grid all speak about one pixel. ``valid_ts_utc``
+    grid with the same 1 km disc p90 as ``observed_mm_h`` — so this series
+    and the ETA grid speak about one pixel. ``valid_ts_utc``
     is ``generated_at_utc + lead_min``, and lead 0 is valid *now*: the field
     advected forward by the frame age, which is the only product that can
     say whether it is raining at the point at this moment (the newest
@@ -254,8 +254,8 @@ class ForecastPointResponse(BaseModel):
     eta_min: float | None
     # Ensemble-median rain rate at the pixel's ETA step; null with no ETA.
     intensity_mm_h: float | None
-    # OBSERVED rain rate at the pixel right now (p90 over the ~2 km product
-    # block of the newest composite), mm/h. The only non-forecast field
+    # OBSERVED rain rate at the point (p90 over the 1 km disc around it, in
+    # the newest composite), mm/h. The only non-forecast field
     # here: no ETA/probability product can say whether it is raining at the
     # point *at this moment*, because the ensemble's first timestep is
     # already ~10 min out. Null when the pixel is nodata or the cycle
@@ -284,6 +284,10 @@ class ForecastPointResponse(BaseModel):
     # ``fitted_at_utc`` of the post-processing model behind ``p_post``;
     # null when none spoke for this point.
     postprocess_fitted_at_utc: datetime | None = None
+    # What that model's outcomes were read from: ``radar`` (rain on the
+    # radar at the place) or ``gauge`` (DMI's rain gauges); null when no
+    # model spoke for this point. The page picks its wording by it.
+    served_truth: Literal["radar", "gauge"] | None = None
     # Global confidence scalar from the latest ``state.json`` (Phase A keeps
     # confidence global, plan §A1); null when no state is available yet.
     confidence: float | None

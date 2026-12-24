@@ -2,7 +2,7 @@
 
 Fully synthetic: ``review_frames.write_fixture_composite`` writes real
 DMI-dialect ODIM HDF5 files into a corpus-shaped ``YYYY/MM`` tree, so every
-test runs the production path (``parse_composite`` → Z–R → block p90 →
+test runs the production path (``parse_composite`` → Z–R → disc p90 →
 quantise) rather than a stub, and the builder's ``--fixture`` mode uses the
 same helper.
 
@@ -83,7 +83,7 @@ def _dbz_field() -> np.ndarray:
 
 def _nodata_mask() -> np.ndarray:
     """Native pixels the radar did not measure — two whole product blocks
-    (rows 0:8, cols 0:8 at f = 4), so the block p90 has nothing to average
+    (rows 0:8, cols 0:8 at f = 4), so the disc p90 has nothing to average
     with and the product pixel is genuinely unknown."""
     mask = np.zeros((GRID_PX, GRID_PX), dtype=bool)
     mask[0:8, 0:8] = True
@@ -475,9 +475,12 @@ def test_nodata_block_is_level_255_not_zero_mm_h(
     assert not np.any(decoded[0:2, 0:2] == 0.0)
 
     # Native rows 8:16, cols 0:8 are undetect — measured, nothing fell →
-    # a real 0 mm/h at level 0, which is a DIFFERENT statement.
-    assert np.all(levels[2:4, 0:2] == 0)
-    assert np.all(decoded[2:4, 0:2] == 0.0)
+    # a real 0 mm/h at level 0, which is a DIFFERENT statement. (Product
+    # row 2 sits ON the border at native row 8: half of its discs is
+    # measured, and at the array's edge only a quarter, which is unknown.)
+    assert np.all(levels[3, 0:2] == 0) and levels[2, 1] == 0
+    assert np.all(decoded[3, 0:2] == 0.0) and decoded[2, 1] == 0.0
+    assert levels[2, 0] == NODATA_LEVEL
 
     # Both are transparent in the overlay, which is why the grayscale grid
     # (not the colours) is what the read-out samples.
@@ -487,7 +490,8 @@ def test_nodata_block_is_level_255_not_zero_mm_h(
 
     # A partly-covered block keeps the pixels it has: the whole grid is not
     # nodata just because two blocks are.
-    assert np.count_nonzero(levels == NODATA_LEVEL) == 4
+    # (Four, the two at the border, and the array's other corner.)
+    assert np.count_nonzero(levels == NODATA_LEVEL) == 6
 
 
 def test_scaling_is_read_from_the_file_not_hardcoded(tmp_path: Path) -> None:

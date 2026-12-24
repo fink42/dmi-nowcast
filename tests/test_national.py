@@ -22,6 +22,7 @@ from dmi_nowcast_core.national import (
     national_products,
     observed_rain_grid,
 )
+from dmi_nowcast_core.radar_truth import rain_at_points
 from dmi_nowcast_core.parse import parse_composite
 from dmi_nowcast_core.probabilistic import aggregate_at_home
 from dmi_nowcast_core.sample import disc_pixel_indices
@@ -505,65 +506,89 @@ def test_motion_grids_reject_bad_inputs():
 # ---------------------------------------------------------------------------
 
 
-def _block_field(values: list[list[list[float]]], f: int = 4) -> np.ndarray:
-    """Assemble a native field from per-block 1-D value lists (row-major)."""
-    rows = len(values)
-    cols = len(values[0])
-    field = np.empty((rows * f, cols * f), dtype=np.float32)
-    for r, row in enumerate(values):
-        for c, block in enumerate(row):
-            field[r * f:(r + 1) * f, c * f:(c + 1) * f] = (
-                np.asarray(block, dtype=np.float32).reshape(f, f)
-            )
+#: The 12 pixels of the disc around native edge coordinate (4, 4): the 4×4
+#: square rows/cols 2..5 without its corners, row by row.
+_DISC_AT_4 = [
+    (r, c) for r in range(2, 6) for c in range(2, 6)
+    if (r, c) not in {(2, 2), (2, 5), (5, 2), (5, 5)}
+]
+
+
+def _disc_field(values, fill: float = 0.0) -> np.ndarray:
+    """8×8 native field; product pixel (1, 1) at f = 4 reads ``values``."""
+    field = np.full((8, 8), fill, dtype=np.float32)
+    for (r, c), value in zip(_DISC_AT_4, values, strict=True):
+        field[r, c] = value
     return field
 
 
-def test_observed_grid_block_p90_hand_computed():
-    """Each 4×4 block reduces to np.percentile(block, 90) over its values."""
-    ramp = list(np.arange(16, dtype=np.float32))          # 0 .. 15
-    flat = [3.0] * 16
-    mixed = [0.0] * 12 + [4.0, 5.0, 6.0, 7.0]
-    field = _block_field([[ramp, flat], [mixed, flat]])
-
-    out = observed_rain_grid(field, downsample_factor=4)
-
+def test_observed_grid_disc_p90_hand_computed():
+    """Product pixel (r, c) is p90 over the 12 pixels around (4r, 4c)."""
+    out = observed_rain_grid(_disc_field(np.arange(12.0), fill=99.0))
     assert out.shape == (2, 2)
     assert out.dtype == np.float32
-    # p90 of 0..15 → virtual index 15 * 0.9 = 13.5 → 13.5 (linear interp).
-    assert float(out[0, 0]) == pytest.approx(13.5)
-    assert float(out[0, 1]) == pytest.approx(3.0)
-    assert float(out[1, 1]) == pytest.approx(3.0)
-    # p90 of twelve 0s then 4,5,6,7 → index 13.5 → between 5 and 6.
-    assert float(out[1, 0]) == pytest.approx(5.5)
+    # p90 of 0..11 → virtual index 11 * 0.9 = 9.9; none of the 99s around
+    # the disc (its square's corners included) is read.
+    assert float(out[1, 1]) == pytest.approx(9.9)
+    mixed = [0.0] * 8 + [4.0, 5.0, 6.0, 7.0]
+    # Index 9.9 → between 5 and 6.
+    assert float(observed_rain_grid(_disc_field(mixed))[1, 1]) == pytest.approx(5.9)
 
 
-def test_observed_grid_one_hot_pixel_does_not_wet_a_dry_block():
+def test_observed_grid_is_the_disc_at_each_product_corner():
+    """The grid and the point reading are one definition: product pixel
+    (r, c) IS ``rain_at_points`` at native edge coordinate (f*r, f*c)."""
+    rng = np.random.default_rng(3)
+    field = rng.gamma(1.5, 2.0, size=(64, 50)).astype(np.float32)
+    field[rng.random(field.shape) < 0.45] = np.nan
+    for f in (1, 2, 3, 4):
+        for pixel_km in (0.5, 0.4):
+            got = observed_rain_grid(field, downsample_factor=f, pixel_km=pixel_km)
+            r, c = np.mgrid[0:got.shape[0], 0:got.shape[1]]
+            expected = rain_at_points(
+                field, r.ravel() * f, c.ravel() * f, pixel_km=pixel_km,
+            ).reshape(got.shape)
+            assert np.array_equal(np.isnan(got), np.isnan(expected))
+            assert np.isnan(expected).any() and np.isfinite(expected).any()
+            finite = ~np.isnan(expected)
+            assert np.allclose(got[finite], expected[finite], atol=1e-5)
+
+
+def test_observed_grid_is_not_shifted():
+    """A shower around the place is read; one a square further on is not."""
+    field = np.zeros((16, 16), np.float32)
+    field[6:10, 6:10] = 5.0                    # centred on native (8, 8)
+    out = observed_rain_grid(field)
+    assert float(out[2, 2]) == pytest.approx(5.0)
+    out[2, 2] = 0.0
+    assert not np.nansum(out)
+
+
+def test_observed_grid_one_hot_pixel_does_not_wet_a_dry_place():
     """The whole point of p90 over max: DMI's composite is column-max, so a
-    single clutter/virga pixel must not make a 2×2 km block 'raining'."""
-    block = [0.0] * 15 + [40.0]                # one hot pixel in 16
-    field = _block_field([[block]])
-    out = observed_rain_grid(field, downsample_factor=4)
-    assert float(out[0, 0]) == pytest.approx(0.0)
-
-    # The interpolated index is 13.5, so the wet fraction has to reach
-    # 3/16 before the block reads fully wet: two hot pixels only get half
-    # way there, three or more carry the block.
-    field = _block_field([[[0.0] * 14 + [40.0] * 2]])
-    assert float(observed_rain_grid(field, downsample_factor=4)[0, 0]) == pytest.approx(20.0)
-    field = _block_field([[[0.0] * 13 + [40.0] * 3]])
-    assert float(observed_rain_grid(field, downsample_factor=4)[0, 0]) == pytest.approx(40.0)
+    single clutter/virga pixel must not make a place 'raining'."""
+    at = lambda hot: float(observed_rain_grid(  # noqa: E731
+        _disc_field([0.0] * (12 - hot) + [40.0] * hot)
+    )[1, 1])
+    assert at(1) == pytest.approx(0.0)
+    # The interpolated index is 9.9: two hot pixels get most of the way,
+    # three read at the full rate.
+    assert at(2) == pytest.approx(36.0)
+    assert at(3) == pytest.approx(40.0)
 
 
-def test_observed_grid_nan_blocks_and_partial_coverage():
-    """A block is nodata only when every native pixel in it is."""
-    all_nan = [float("nan")] * 16
-    partly = [float("nan")] * 12 + [1.0, 2.0, 3.0, 4.0]
-    field = _block_field([[all_nan, partly]])
-
-    out = observed_rain_grid(field, downsample_factor=4)
+def test_observed_grid_nodata_and_partial_coverage():
+    """Unknown below half of the disc, a percentile of the rest above it."""
+    nan = float("nan")
+    out = observed_rain_grid(_disc_field([nan] * 6 + [1.0] * 5 + [2.0], fill=nan))
+    assert float(out[1, 1]) == pytest.approx(1.5)      # index 5 * 0.9 = 4.5
+    out = observed_rain_grid(_disc_field([nan] * 7 + [1.0] * 5, fill=nan))
+    assert np.isnan(out[1, 1])
+    # Outside the array is missing too: an edge has half its disc, a corner
+    # a quarter.
+    out = observed_rain_grid(np.ones((8, 8), np.float32))
+    assert float(out[0, 1]) == 1.0
     assert np.isnan(out[0, 0])
-    # p90 over the four present values: index 3 * 0.9 = 2.7 → 3.7.
-    assert float(out[0, 1]) == pytest.approx(3.7)
 
 
 def test_observed_grid_shape_matches_the_stride_sliced_product_grid():
@@ -577,40 +602,13 @@ def test_observed_grid_shape_matches_the_stride_sliced_product_grid():
             assert out.shape == field[::f, ::f].shape, (shape, f)
 
 
-def test_observed_grid_f1_is_the_identity():
-    rng = np.random.default_rng(11)
-    field = rng.normal(size=(12, 9)).astype(np.float32)
-    field[3, 4] = np.nan
-    out = observed_rain_grid(field, downsample_factor=1)
-    assert out.shape == field.shape
-    assert np.array_equal(out, field, equal_nan=True)
-    assert out is not field, "the caller's array must not be aliased"
-
-
-def test_observed_grid_agrees_with_numpy_nanpercentile():
-    """The fast sort path IS ``np.nanpercentile(block, 90)``; a divergence
-    here means the served observation stops matching its own docstring."""
-    rng = np.random.default_rng(3)
-    field = rng.gamma(1.5, 2.0, size=(64, 48)).astype(np.float32)
-    field[rng.random(field.shape) < 0.35] = np.nan
-    f = 4
-
-    got = observed_rain_grid(field, downsample_factor=f)
-    blocks = field.reshape(field.shape[0] // f, f, field.shape[1] // f, f)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        expected = np.nanpercentile(blocks, 90, axis=(1, 3)).astype(np.float32)
-
-    assert np.array_equal(np.isnan(got), np.isnan(expected))
-    finite = ~np.isnan(expected)
-    assert np.allclose(got[finite], expected[finite], atol=1e-5)
-
-
 def test_observed_grid_rejects_bad_inputs():
     with pytest.raises(ValueError, match="2-D"):
         observed_rain_grid(np.zeros((4, 4, 4), np.float32))
     with pytest.raises(ValueError, match="downsample_factor"):
         observed_rain_grid(np.zeros((8, 8), np.float32), downsample_factor=0)
+    with pytest.raises(ValueError, match="no pixel centre"):
+        observed_rain_grid(np.zeros((8, 8), np.float32), pixel_km=2.0)
 
 
 # ---------------------------------------------------------------------------

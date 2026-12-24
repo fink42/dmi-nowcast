@@ -102,6 +102,21 @@ knows only ``generated_at_utc`` is still correct:
     When the live sections were last rebuilt. Equal to ``built_at_utc``
     on a full build.
 
+Which truth
+-----------
+
+:attr:`QualityInputs.truth` says what the numbers are held against, and
+the document repeats it as ``truth``. ``"gauge"`` is everything described
+above. With ``"radar"`` (the served models were fitted on the radar, see
+:mod:`dmi_nowcast_core.radar_truth`) the referee is the later radar images
+over the same places, read back from the rows' own ``observed_mm_h``: the
+warnings, the "raining now" check, the station map, the recent warnings,
+the threshold table and ``reliability.radar``, which is then the SERVED
+model's curve and not the national one. ``reliability.gauge`` is null, and
+the gauges are left with one block, ``gauge_check``: how many of the same
+warnings a rain gauge confirmed. A document never mixes the two: a live
+refresh over a document with the other truth is refused.
+
 Everything is timezone-aware UTC end to end; conversion to a viewer's
 clock is the browser's business.
 """
@@ -121,9 +136,21 @@ import numpy as np
 from .push_rules import DEFAULT_PERSISTENCE_OBS, DEFAULT_REARM_AFTER_MIN
 from .push_thresholds import (
     OBJECTIVE_SPEC as THRESHOLDS_OBJECTIVE_SPEC,
+    TRUTH_GAUGE,
+    TRUTH_RADAR,
+    limits_truth,
     load_thresholds,
     onset_rule,
     validate_leads_table,
+)
+from .radar_truth import (
+    RADAR_DRY_MIN,
+    RADAR_FRAME_MIN,
+    RADAR_RADIUS_KM,
+    RADAR_START_TOLERANCE_MIN,
+    RADAR_WET_MM_H,
+    RadarSeries,
+    radar_series,
 )
 from .warning_score import (
     DEFAULT_COVERAGE_GAP_MIN,
@@ -148,6 +175,9 @@ __all__ = [
     "DEFAULT_SERVED_LEADS",
     "RADAR_SOURCE",
     "GAUGE_SOURCE",
+    "TRUTH_GAUGE",
+    "TRUTH_RADAR",
+    "report_truth",
     "QualityInputs",
     "build_quality_report",
     "render_markdown",
@@ -254,6 +284,10 @@ class QualityInputs:
     #: horizon→threshold table the push rule serves. Feeds ``thresholds``
     #: and nothing else.
     thresholds_path: Path | None = None
+    #: What the numbers are held against: :data:`TRUTH_GAUGE` or
+    #: :data:`TRUTH_RADAR`. Follows the served models, so the nightly job
+    #: sets it from their ``truth`` header; see the module docstring.
+    truth: str = TRUTH_GAUGE
     live_days: int = 90
     live_days_secondary: int = 30
     #: Overrides ``datetime.now(timezone.utc)``; tests pin it.
@@ -365,6 +399,12 @@ def _parse_ts(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def report_truth(report: Any) -> str:
+    """The truth a document was built under; absent means gauge."""
+    value = report.get("truth") if isinstance(report, Mapping) else None
+    return TRUTH_RADAR if value == TRUTH_RADAR else TRUTH_GAUGE
 
 
 def _round(value: float | None, places: int = 6) -> float | None:
@@ -1342,6 +1382,8 @@ class _Scoreboard:
     #: Only when the scoreboard was re-decided: stored actions carry no
     #: retraction instant to grade.
     all_clear: dict | None = None
+    #: Radar truth only: how many of the same warnings a gauge confirmed.
+    gauge_check: dict | None = None
 
 
 class _WithGauge(Mapping):
@@ -1379,16 +1421,132 @@ class _WithGauge(Mapping):
         return self._row.get(key, default)
 
 
-def _slot_ends(stamps: Sequence[datetime | None]) -> list[datetime | None]:
-    """``slot_end_of`` for every stamp, vectorised; ``None`` stays ``None``."""
-    micros = np.fromiter(
+def _micros(stamps: Iterable[datetime | None], count: int) -> "np.ndarray":
+    """Aware datetimes → int64 UTC microseconds, ``None`` → ``_NAT_US``."""
+    return np.fromiter(
         (
             _NAT_US if s is None
             else (s - _EPOCH) // timedelta(microseconds=1)
             for s in stamps
         ),
-        dtype=np.int64, count=len(stamps),
+        dtype=np.int64, count=count,
     )
+
+
+def _radar_series_of(
+    station_of: Sequence[str],
+    radar_us: "np.ndarray",
+    observed: "np.ndarray",
+) -> RadarSeries:
+    """The rows' own radar readings as one frame grid per place.
+
+    A frame no row has is unknown, never dry (``radar_truth``).
+    """
+    held = radar_us != _NAT_US
+    return radar_series(
+        np.asarray(station_of, dtype=str)[held],
+        radar_us[held] / 1e6,
+        observed[held],
+    )
+
+
+def _radar_now(
+    series: RadarSeries,
+    station_of: Sequence[str],
+    generated_us: "np.ndarray",
+    radar_us: "np.ndarray",
+) -> list[bool | None]:
+    """Did the radar show rain at each row's own decision instant?
+
+    Read from the image taken nearest that instant, which reaches us long
+    after the row was written. ``None`` when that image is missing, and
+    when it is the row's own: a reading is never compared with itself.
+    """
+    step = RADAR_FRAME_MIN * 60 * 1_000_000
+    has = (generated_us != _NAT_US) & (radar_us != _NAT_US)
+    now = np.where(has, generated_us, 0)
+    frame = (now + step // 2) // step
+    own = np.round(np.where(has, radar_us, 0) / step).astype(np.int64)
+    column = frame - series.first_sec // (RADAR_FRAME_MIN * 60)
+    names, codes = np.unique(
+        np.asarray(station_of, dtype=str), return_inverse=True,
+    )
+    row = series.station_index(names)[codes]
+    ok = (
+        has & (frame > own) & (row >= 0)
+        & (column >= 0) & (column < series.n_frames)
+    )
+    if not ok.any():
+        return [None] * len(ok)
+    row, column = np.where(ok, row, 0), np.where(ok, column, 0)
+    ok &= series.known[row, column]
+    wet = series.wet[row, column]
+    return [bool(w) if k else None for w, k in zip(wet.tolist(), ok.tolist())]
+
+
+def _share_caught(results: Iterable[Any]) -> float | None:
+    """Starts caught ÷ starts that could have been, from the onset rows.
+
+    What ``pod`` is under the radar definition, where two warnings may
+    both be right about one start (``score_warnings``' ``shared_onsets``).
+    """
+    outcomes = [o.outcome for r in results for o in r.onsets]
+    caught = outcomes.count("hit")
+    total = caught + outcomes.count("miss")
+    return caught / total if total else None
+
+
+def _gauge_check(
+    results: Mapping[str, Any],
+    warnings_by_station: Mapping[str, Sequence[tuple]],
+    truth: "_GaugeTruth",
+    inputs: QualityInputs,
+) -> dict | None:
+    """How many of the radar-graded warnings a rain gauge confirmed.
+
+    Confirmed means what a right warning meant under the gauges: rain
+    began in the gauge within the lead and the tolerance. Only warnings
+    the gauge can answer for are counted, so a gauge that was silent is
+    neither a yes nor a no. ``None`` without a gauge to ask.
+    """
+    asked = confirmed = 0
+    for station, result in results.items():
+        graded = {
+            w.sent_utc for w in result.warnings
+            if w.outcome in ("hit", "false_alarm")
+        }
+        if not graded or station not in truth.known:
+            continue
+        answers = score_warnings(
+            warnings_by_station.get(station, []),
+            truth.onsets.get(station, []),
+            lead_min=inputs.lead_min,
+            tolerance_min=inputs.tolerance_min,
+            dry_min=inputs.dry_min,
+            onset_min_mm=inputs.onset_min_mm,
+            known_until=truth.known_until.get(station),
+            gauge_known=truth.known.get(station),
+            shared_onsets=True,
+        )
+        for warning in answers.warnings:
+            if (
+                warning.sent_utc in graded
+                and warning.outcome in ("hit", "false_alarm")
+            ):
+                asked += 1
+                confirmed += warning.outcome == "hit"
+    if not asked:
+        return None
+    return {
+        "warnings": asked,
+        "confirmed": confirmed,
+        "share": _round(confirmed / asked),
+    }
+
+
+def _slot_ends(stamps: Sequence[datetime | None]) -> list[datetime | None]:
+    """``slot_end_of`` for every stamp, vectorised; ``None`` stays ``None``."""
+    micros = _micros(stamps, len(stamps))
     ends = np.where(micros == _NAT_US, _NAT_US, slot_ends_of_us(micros))
     return _datetimes(ends)
 
@@ -1415,9 +1573,15 @@ def _score_decisions(
     coverage runs, the same gauge truth and the same
     :func:`~dmi_nowcast_core.warning_score.score_warnings`. Only the list
     of warnings differs.
+
+    Under :data:`TRUTH_RADAR` the starts, the known frames and the "now"
+    reading come from :func:`_radar_series_of` instead, the numbers of
+    :mod:`~dmi_nowcast_core.radar_truth` replace the gauge rule's, and the
+    gauge store is read only for ``gauge_check``.
     """
     board = _Scoreboard()
-    if not rows or inputs.corpus_dir is None:
+    by_radar = inputs.truth == TRUTH_RADAR
+    if not rows or (inputs.corpus_dir is None and not by_radar):
         return board
 
     # Each row's decision instant, station and gauge slot, once: a season
@@ -1448,14 +1612,37 @@ def _score_decisions(
         if slot is not None
     }
     # Months and stations the rows cover, never the whole archive.
-    truth = _gauge_truth(
+    truth = _GaugeTruth() if inputs.corpus_dir is None else _gauge_truth(
         Path(inputs.corpus_dir), station_ids, (window_from, window_to),
         needed, dry_min=inputs.dry_min, onset_min_mm=inputs.onset_min_mm,
         min_known_slots=inputs.min_known_slots,
     )
+    gauges = truth
+    now_wet: list[bool | None] = []
+    if by_radar:
+        radar_us = _micros(radar_of, len(radar_of))
+        observed = rows.columns["observed_mm_h"] if columnar else np.array(
+            [
+                np.nan if r.get("observed_mm_h") is None
+                else float(r["observed_mm_h"]) for r in rows
+            ], dtype=np.float64,
+        )
+        series = _radar_series_of(station_of, radar_us, observed)
+        # The same maps, answered by the radar. No dead gauges here: a
+        # broken bucket says nothing about what the radar saw there.
+        truth = _GaugeTruth(
+            onsets=series.onsets(),
+            known_until=series.known_until(),
+            known_slots=int(series.known.sum()),
+            known=series.known_grids(),
+        )
+        now_wet = _radar_now(
+            series, station_of, _micros(parsed, len(parsed)), radar_us,
+        )
+        del series, radar_us, observed
     if truth.known_slots == 0:
         return board
-    board.dead_gauges = tuple(truth.dead)
+    board.dead_gauges = tuple(gauges.dead)
     # A dead gauge is out of the pool entirely: its warnings are not false
     # alarms, its silence is not a miss, and its slots are not evidence
     # about "raining now" either.
@@ -1509,11 +1696,17 @@ def _score_decisions(
     # frames the service actually evaluated, which on a fresh install is
     # one day. Without this the first live report counted every rain event
     # since the backfill as a miss — 2 088 of them against five warnings.
+    tolerance_min = (
+        RADAR_START_TOLERANCE_MIN if by_radar else inputs.tolerance_min
+    )
+    dry_min = RADAR_DRY_MIN if by_radar else inputs.dry_min
+    # The radar definition has no amount rule.
+    onset_min_mm = 0.0 if by_radar else inputs.onset_min_mm
     coverage_by_station = {
         station: coverage_runs(
             stamps,
             max_gap_min=inputs.coverage_gap_min,
-            extend_min=inputs.lead_min + inputs.tolerance_min,
+            extend_min=inputs.lead_min + tolerance_min,
         )
         for station, stamps in frames_by_station.items()
     }
@@ -1522,22 +1715,28 @@ def _score_decisions(
             warnings_by_station.get(station, []),
             truth.onsets.get(station, []),
             lead_min=inputs.lead_min,
-            tolerance_min=inputs.tolerance_min,
-            dry_min=inputs.dry_min,
-            onset_min_mm=inputs.onset_min_mm,
+            tolerance_min=tolerance_min,
+            dry_min=dry_min,
+            onset_min_mm=onset_min_mm,
             known_until=truth.known_until.get(station),
             coverage=coverage_by_station.get(station, []),
             gauge_known=truth.known.get(station),
+            shared_onsets=by_radar,
         )
         for station in station_ids
     }
     pooled = pooled_summary(
         results.values(),
         lead_min=inputs.lead_min,
-        tolerance_min=inputs.tolerance_min,
-        dry_min=inputs.dry_min,
-        onset_min_mm=inputs.onset_min_mm,
+        tolerance_min=tolerance_min,
+        dry_min=dry_min,
+        onset_min_mm=onset_min_mm,
     )
+    if by_radar:
+        pooled["pod"] = _share_caught(results.values())
+        board.gauge_check = _gauge_check(
+            results, warnings_by_station, gauges, inputs,
+        )
     if inputs.decide_warnings is not None:
         median = pooled.get("all_clear_median_min")
         board.all_clear = {
@@ -1587,15 +1786,22 @@ def _score_decisions(
     # The row with its gauge flag beside it — a two-slot view, not a copy
     # of the row: a season of copies was a third full set of dicts.
     resolved: list[_WithGauge] = []
-    for row, station, slot in zip(rows, station_of, slots):
-        if slot is None:
-            continue
-        key = (station, slot)
-        if key not in truth.wet_at:
-            continue
-        resolved.append(_WithGauge(row, truth.wet_at[key]))
+    if by_radar:
+        resolved = [
+            _WithGauge(row, wet) for row, wet in zip(rows, now_wet)
+            if wet is not None
+        ]
+    else:
+        for row, station, slot in zip(rows, station_of, slots):
+            if slot is None:
+                continue
+            key = (station, slot)
+            if key not in truth.wet_at:
+                continue
+            resolved.append(_WithGauge(row, truth.wet_at[key]))
+    now_threshold = RADAR_WET_MM_H if by_radar else inputs.raining_now_mm_h
     agreement = raining_now_agreement(
-        resolved, threshold_mm_h=inputs.raining_now_mm_h,
+        resolved, threshold_mm_h=now_threshold,
     )
     forecast = agreement["forecast_now"]
     observed = agreement["observed"]
@@ -1627,13 +1833,13 @@ def _score_decisions(
         summary = result.summary
         enough = summary["warnings"] >= inputs.min_station_warnings
         station_now = raining_now_agreement(
-            rows_by_station.get(station, []),
-            threshold_mm_h=inputs.raining_now_mm_h,
+            rows_by_station.get(station, []), threshold_mm_h=now_threshold,
         )
+        pod = _share_caught([result]) if by_radar else summary["pod"]
         board.per_station[station] = {
             "n_events": counts_by_station[station],
             "warnings": int(summary["warnings"]),
-            "warn_pod": _round(summary["pod"]) if enough else None,
+            "warn_pod": _round(pod) if enough else None,
             "warn_far": _round(summary["far"]) if enough else None,
             "raining_now_agreement": _round(
                 station_now["forecast_now"]["agreement"],
@@ -1669,7 +1875,12 @@ def _score_decisions(
                 # but it is "the number this warning was sent for", not
                 # necessarily the curve-calibrated one.
                 "p_rain": _round(probability),
-                "gauge_onset_utc": _iso(warning.onset_utc),
+                "gauge_onset_utc": (
+                    None if by_radar else _iso(warning.onset_utc)
+                ),
+                "radar_onset_utc": (
+                    _iso(warning.onset_utc) if by_radar else None
+                ),
                 "outcome": warning.outcome,
                 "lead_error_min": _round(warning.lead_error_min, 3),
                 "_sent": warning.sent_utc,
@@ -1741,7 +1952,8 @@ def _station_geometry(inputs: QualityInputs) -> dict[str, dict]:
 def _stations_section(
     board: _Scoreboard,
     geometry: Mapping[str, dict],
-    gauge_brier: Mapping[str, float],
+    brier: Mapping[str, float],
+    truth: str = TRUTH_GAUGE,
 ) -> dict | None:
     """GeoJSON of the benchmark stations with their scores.
 
@@ -1749,9 +1961,13 @@ def _stations_section(
     these features are rendered, and a point with no position is not a
     feature. A station with coordinates but no scores is kept — "measured
     here, nothing conclusive yet" is a fact the map should show.
+
+    ``brier`` lands under the name of the truth it was scored against. A
+    radar document keeps ``brier_gauge`` as a null, which older readers
+    require to be present.
     """
     features: list[dict] = []
-    for station in sorted(set(board.per_station) | set(gauge_brier)):
+    for station in sorted(set(board.per_station) | set(brier)):
         geo = geometry.get(station)
         if geo is None or geo.get("lat") is None or geo.get("lon") is None:
             continue
@@ -1769,7 +1985,13 @@ def _stations_section(
                 "name": geo.get("name") or station,
                 "kind": geo.get("kind") or "",
                 "n_events": int(scores.get("n_events", 0)),
-                "brier_gauge": _round(gauge_brier.get(station)),
+                **(
+                    {
+                        "brier_gauge": None,
+                        "brier_radar": _round(brier.get(station)),
+                    } if truth == TRUTH_RADAR
+                    else {"brier_gauge": _round(brier.get(station))}
+                ),
                 "warn_pod": scores.get("warn_pod"),
                 "warn_far": scores.get("warn_far"),
                 "warnings": int(scores.get("warnings", 0)),
@@ -1851,14 +2073,28 @@ def _thresholds_section(inputs: QualityInputs) -> dict | None:
     doc = load_thresholds(inputs.thresholds_path)
     if doc is None:
         return None
+    if limits_truth(doc) != inputs.truth:
+        # Limits fitted for the other models, on the other truth. Their
+        # rates would be read as this page's.
+        return None
+    leads = {
+        key: _headline_row(doc, key, entry)
+        for key, entry in doc["leads"].items()
+    }
+    if inputs.truth == TRUTH_RADAR:
+        # The radar cannot disagree with itself.
+        leads = {
+            key: (
+                {**row, "radar_plateau": None, "agrees_with_radar": None}
+                if isinstance(row, dict) else row
+            )
+            for key, row in leads.items()
+        }
     return {
         "fitted_at_utc": doc["fitted_at_utc"],
         "objective": doc["objective"],
         "fallback_threshold_pct": doc["fallback_threshold_pct"],
-        "leads": {
-            key: _headline_row(doc, key, entry)
-            for key, entry in doc["leads"].items()
-        },
+        "leads": leads,
     }
 
 
@@ -1953,12 +2189,25 @@ _GAUGE_OUTCOME = (
 )
 
 
-def _mode_phrase(block: Mapping[str, Any] | None) -> str | None:
+#: The outcome of ``reliability.radar`` in a radar document, where the
+#: curve is the served model's.
+_SERVED_RADAR_OUTCOME = (
+    "scored against the later radar images over the same places: "
+    f"≥ {RADAR_WET_MM_H:g} mm/h inside each lead"
+)
+
+
+def _mode_phrase(
+    block: Mapping[str, Any] | None, truth: str = TRUTH_GAUGE,
+) -> str | None:
     """The clause describing one truth's probability, or None if absent."""
     if not block or not block.get("curves"):
         return None
     mode = str(block.get("mode") or "none")
-    return _MODE_WORDS.get(mode, mode).format(fold=block.get("fold") or "month")
+    words = _MODE_WORDS.get(mode, mode)
+    if truth == TRUTH_RADAR:
+        words = words.replace("gauge-trained", "radar-trained")
+    return words.format(fold=block.get("fold") or "month")
 
 
 def _brier_improvement(
@@ -2088,6 +2337,24 @@ def _merge_served_rule(
     return subscriber
 
 
+def _headline_bin_sentence(inputs: QualityInputs) -> str:
+    return (
+        f"the highest bin at the headline lead with n ≥ "
+        f"{inputs.headline_min_n}; failing that, the most populated "
+        f"bin above {inputs.headline_min_prob:g}"
+    )
+
+
+def _coverage_sentence(inputs: QualityInputs, tolerance_min: int) -> str:
+    return (
+        f"an onset counts only inside a run of decision rows — "
+        f"consecutive frames no more than {inputs.coverage_gap_min} min "
+        f"apart, extended by {inputs.lead_min} + {tolerance_min} "
+        f"min at the end. Rain outside those runs fell while the "
+        f"service was not watching and is neither a hit nor a miss"
+    )
+
+
 def _methods_section(
     inputs: QualityInputs,
     radar: Mapping[str, Any] | None,
@@ -2151,18 +2418,8 @@ def _methods_section(
         "reliability_brier_improvement": _brier_improvement(
             radar_curves, inputs.headline_lead_min,
         ),
-        "headline_bin_rule": (
-            f"the highest bin at the headline lead with n ≥ "
-            f"{inputs.headline_min_n}; failing that, the most populated "
-            f"bin above {inputs.headline_min_prob:g}"
-        ),
-        "coverage_rule": (
-            f"an onset counts only inside a run of decision rows — "
-            f"consecutive frames no more than {inputs.coverage_gap_min} min "
-            f"apart, extended by {inputs.lead_min} + {inputs.tolerance_min} "
-            f"min at the end. Rain outside those runs fell while the "
-            f"service was not watching and is neither a hit nor a miss"
-        ),
+        "headline_bin_rule": _headline_bin_sentence(inputs),
+        "coverage_rule": _coverage_sentence(inputs, inputs.tolerance_min),
         "pending_rule": (
             "a warning whose window (sent + lead + tolerance) reaches past "
             "the last gauge slot the station reported, and which has "
@@ -2180,6 +2437,99 @@ def _methods_section(
         # archive does not. A station dropped from the scoreboard has to
         # be named somewhere, or the numbers cannot be reproduced.
         "dead_gauge_rule": _dead_gauge_sentence(inputs, dead_gauges),
+    }
+
+
+def _frame_age_of_rows(rows: Any) -> tuple[float, float] | None:
+    """How old the radar image behind a decision was: 5th to 95th percentile.
+
+    Not the extremes: one stalled cycle would then speak for the season.
+    """
+    if not len(rows):
+        return None
+    generated = rows.columns["generated_at"]
+    radar = rows.columns["radar_ts"]
+    has = (generated != _NAT_US) & (radar != _NAT_US)
+    if not has.any():
+        return None
+    low, high = np.percentile((generated[has] - radar[has]) / 6e7, [5, 95])
+    return float(low), float(high)
+
+
+def _radar_methods_section(
+    inputs: QualityInputs,
+    radar: Mapping[str, Any] | None,
+    summary: Mapping[str, Any],
+    frame_age: tuple[float, float] | None,
+    dead_gauges: Sequence[Any] = (),
+) -> dict | None:
+    """:func:`_methods_section` for a radar document.
+
+    Same keys, so a reader of either kind finds its way, plus
+    ``radar_rule``: the definition as numbers, which the page puts into
+    its own sentences. Null without a frame age, as in the gauge document.
+    """
+    if frame_age is None:
+        return None
+    window = f"{inputs.lead_min} + {RADAR_START_TOLERANCE_MIN} minutes"
+    phrase = _mode_phrase(radar, TRUTH_RADAR)
+    return {
+        # Only behind ``gauge_check`` now.
+        "gauge_wet_rule": (
+            f"≥ {WET_PRECIP_MM:g} mm, or ≥ {WET_DUR_MIN:g} min with "
+            f"precipitation, in a {SLOT_MIN}-minute gauge slot"
+        ),
+        "radar_wet_rule": (
+            f"≥ {RADAR_WET_MM_H:g} mm/h on the radar, as the 90th percentile "
+            f"of the pixels within {RADAR_RADIUS_KM:g} km of the place"
+        ),
+        "onset_rule": (
+            f"first wet radar image after ≥ {RADAR_DRY_MIN} dry min; a "
+            f"warning is right when that image falls within {window} after "
+            f"it, and a start is caught when a warning was sent within "
+            f"{window} before it"
+        ),
+        "radar_rule": {
+            "wet_mm_h": RADAR_WET_MM_H,
+            "radius_km": RADAR_RADIUS_KM,
+            "dry_min": RADAR_DRY_MIN,
+            "tolerance_min": RADAR_START_TOLERANCE_MIN,
+            "frame_min": RADAR_FRAME_MIN,
+        },
+        "threshold_mm_h": RADAR_WET_MM_H,
+        "frame_age_range_min": [
+            _round(frame_age[0], 1), _round(frame_age[1], 1),
+        ],
+        "subscriber_rule": _subscriber_rule(inputs, summary),
+        "sources": {"radar": RADAR_SOURCE, "gauges": GAUGE_SOURCE},
+        "reliability_probability": (
+            "not measured" if phrase is None
+            else f"radar: {phrase}, {_SERVED_RADAR_OUTCOME}"
+        ),
+        "reliability_brier_improvement": None,
+        "headline_bin_rule": _headline_bin_sentence(inputs),
+        "coverage_rule": _coverage_sentence(inputs, RADAR_START_TOLERANCE_MIN),
+        "pending_rule": (
+            "a warning whose window (sent + lead + tolerance) reaches past "
+            "the last radar image of that place, and which saw no start, is "
+            "pending: excluded from every rate until the images are in"
+        ),
+        "unscorable_rule": (
+            f"a warning that saw no start, and whose window or the "
+            f"{RADAR_DRY_MIN} min before it lacks a radar image, is "
+            f"unscorable: a missing image is unknown, never dry"
+        ),
+        "raining_now_rule": (
+            "the forecast for now against the radar image taken at that "
+            "moment, which arrives later; never an image against itself"
+        ),
+        "gauge_check_rule": (
+            f"of the warnings the radar could grade, those where the rain "
+            f"gauge reported throughout; confirmed when rain with "
+            f"≥ {inputs.onset_min_mm:g} mm began in the gauge within "
+            f"{inputs.lead_min} + {inputs.tolerance_min} minutes. "
+            f"{_dead_gauge_sentence(inputs, dead_gauges)}"
+        ),
     }
 
 
@@ -2274,15 +2624,18 @@ def _usable_previous(previous: Any) -> dict:
     return dict(previous)
 
 
-def _carried_gauge_brier(previous: Mapping[str, Any]) -> dict[str, float]:
-    """The per-station gauge Brier of the last full build, read off its map.
+def _carried_brier(
+    previous: Mapping[str, Any], truth: str = TRUTH_GAUGE,
+) -> dict[str, float]:
+    """The per-station Brier of the last full build, read off its map.
 
     :func:`_stations_section` takes the mapping
     ``reliability_from_corpus(per_point=True)`` produces —
     ``{station_id: brier}`` at the headline lead. A live refresh does not
     run that fit, and the document keeps no other copy of those numbers:
     the one place they survive is the ``brier_gauge`` property of each
-    station feature, so that is where this reads them back from.
+    station feature (``brier_radar`` in a radar document), so that is
+    where this reads them back from.
 
     Only non-null values are carried, which reproduces the nightly
     mapping exactly: a station absent from it took ``None`` out of
@@ -2303,7 +2656,7 @@ def _carried_gauge_brier(previous: Mapping[str, Any]) -> dict[str, float]:
         if not isinstance(props, Mapping):
             continue
         station = props.get("station_id")
-        brier = props.get("brier_gauge")
+        brier = props.get(f"brier_{truth}")
         if not isinstance(station, str) or isinstance(brier, bool):
             continue
         if not isinstance(brier, (int, float)):
@@ -2318,6 +2671,7 @@ def build_quality_report(
     live_only: bool = False,
     previous: Mapping[str, Any] | None = None,
     gauge_reliability: Mapping[str, Any] | None = None,
+    radar_reliability: Mapping[str, Any] | None = None,
 ) -> dict:
     """Produce the ``quality.json`` document for these inputs.
 
@@ -2333,7 +2687,7 @@ def build_quality_report(
     part of the build — and carries every section they feed over from
     ``previous`` unchanged: ``reliability``, ``headline.reliability``,
     ``windows.radar``, ``windows.gauge``, ``methods`` and the per-station
-    gauge Brier behind the map's colours (:func:`_carried_gauge_brier`).
+    gauge Brier behind the map's colours (:func:`_carried_brier`).
     Everything the decision rows and the gauge store feed is rebuilt:
     ``windows.live``, ``headline.warnings``,
     ``headline.persistence_margin``, ``raining_now``, ``stations``,
@@ -2359,12 +2713,33 @@ def build_quality_report(
     All three replaced sections move together on purpose. A window that
     describes one sample under a curve fitted on another is the kind of
     quiet mismatch this page exists to not have.
+
+    ``radar_reliability`` is the same block scored against the radar, for
+    a document whose :attr:`QualityInputs.truth` is :data:`TRUTH_RADAR`:
+    the served models' curves. Neither corpus is read then, and without
+    the block the section is null: the national curve's diagram is of
+    another probability and must not stand in for it.
+
+    A live refresh over a document with the other truth is a
+    :class:`ValueError`: carrying its sections would mix the two. The old
+    document stays until a full build replaces it.
     """
+    by_radar = inputs.truth == TRUTH_RADAR
     carried = _usable_previous(previous) if live_only else {}
+    if live_only and report_truth(carried) != inputs.truth:
+        raise ValueError(
+            f"the previous quality document is held against the "
+            f"{report_truth(carried)} and the served models against the "
+            f"{inputs.truth}: rebuild it in full before refreshing only "
+            "its live sections",
+        )
 
     radar: dict | None = None
     gauge: dict | None = None
-    if not live_only:
+    if by_radar:
+        if radar_reliability and radar_reliability.get("curves"):
+            radar = dict(radar_reliability)
+    elif not live_only:
         curves = _load_curves(inputs.national_curves)
         if inputs.radar_corpus is not None and Path(inputs.radar_corpus).is_file():
             # OUT-OF-SAMPLE. The served curves were fitted on this corpus,
@@ -2410,13 +2785,16 @@ def build_quality_report(
     geometry = _station_geometry(inputs)
     names = {sid: geo.get("name") or sid for sid, geo in geometry.items()}
 
-    gauge_brier: dict[str, float] = {}
+    station_brier: dict[str, float] = {}
+    scored = radar if by_radar else gauge
     if live_only:
-        gauge_brier = _carried_gauge_brier(carried)
-    elif gauge and gauge["per_point_brier"]:
-        headline_curve = _closest_lead(gauge_curves, inputs.headline_lead_min)
+        station_brier = _carried_brier(carried, inputs.truth)
+    elif scored and scored["per_point_brier"]:
+        headline_curve = _closest_lead(
+            scored["curves"], inputs.headline_lead_min,
+        )
         if headline_curve is not None:
-            gauge_brier = gauge["per_point_brier"].get(
+            station_brier = scored["per_point_brier"].get(
                 int(headline_curve["lead_min"]), {},
             )
 
@@ -2448,7 +2826,8 @@ def build_quality_report(
             windows_radar = {
                 "from": radar["window"]["from"],
                 "to": radar["window"]["to"],
-                "events": radar["window"]["events"],
+                # A radar document counts rain starts on the radar here.
+                "events": radar["window"]["starts" if by_radar else "events"],
                 "points": radar["window"]["rows"],
             }
         windows_gauge = None
@@ -2467,10 +2846,16 @@ def build_quality_report(
             "radar": _headline_reliability(radar_curves, inputs),
             "gauge": _headline_reliability(gauge_curves, inputs),
         }
-        methods = _methods_section(
-            inputs, radar, gauge, summary, radar_curves, gauge_curves,
-            dead_gauges=board.dead_gauges,
-        )
+        if by_radar:
+            methods = _radar_methods_section(
+                inputs, radar, summary, _frame_age_of_rows(decisions),
+                dead_gauges=board.dead_gauges,
+            )
+        else:
+            methods = _methods_section(
+                inputs, radar, gauge, summary, radar_curves, gauge_curves,
+                dead_gauges=board.dead_gauges,
+            )
         built_at = stamp
 
     # The all-clear is graded with the scoreboard, on both paths: it is a
@@ -2488,6 +2873,10 @@ def build_quality_report(
             "eta_min": event["eta_min"],
             "p_rain": event["p_rain"],
             "gauge_onset_utc": event["gauge_onset_utc"],
+            **(
+                {"radar_onset_utc": event["radar_onset_utc"]}
+                if by_radar else {}
+            ),
             "outcome": event["outcome"],
             "lead_error_min": event["lead_error_min"],
         }
@@ -2496,6 +2885,9 @@ def build_quality_report(
 
     return {
         "schema_version": SCHEMA_VERSION,
+        # Additive: what every number here is held against. Absent on a
+        # document older than the field, which means "gauge".
+        "truth": inputs.truth,
         "generated_at_utc": stamp,
         # Additive, and the pair that tells a full nightly build from an
         # hourly live refresh apart. ``generated_at_utc`` keeps its old
@@ -2515,10 +2907,13 @@ def build_quality_report(
         },
         "reliability": reliability,
         "raining_now": board.raining_now,
-        "stations": _stations_section(board, geometry, gauge_brier),
+        "stations": _stations_section(
+            board, geometry, station_brier, inputs.truth,
+        ),
         "events": events or None,
         "methods": methods,
         "thresholds": _thresholds_section(inputs),
+        **({"gauge_check": board.gauge_check} if by_radar else {}),
     }
 
 
@@ -2545,6 +2940,11 @@ _RAINING_NOW = {
 _STATION_PROPS = {
     "station_id": str, "name": str, "kind": str, "n_events": int,
     "warnings": int,
+}
+_GAUGE_CHECK = {"warnings": int, "confirmed": int, "share": float}
+_RADAR_RULE = {
+    "wet_mm_h": float, "radius_km": float, "dry_min": int,
+    "tolerance_min": int, "frame_min": int,
 }
 _STATION_NULLABLE = ("brier_gauge", "warn_pod", "warn_far", "raining_now_agreement")
 
@@ -2617,6 +3017,31 @@ def validate_report(report: Any) -> list[str]:
         problems.append(
             "live_refreshed_at_utc: precedes built_at_utc",
         )
+
+    truth = report.get("truth", TRUTH_GAUGE)
+    if truth not in (TRUTH_GAUGE, TRUTH_RADAR):
+        problems.append(f"truth: expected 'radar' or 'gauge', got {truth!r}")
+    by_radar = truth == TRUTH_RADAR
+    if by_radar:
+        # The two rules a radar document must not break: no curve or window
+        # of the other truth, and the definition the page words itself from.
+        for where, block in (
+            ("windows", report.get("windows")),
+            ("reliability", report.get("reliability")),
+        ):
+            if isinstance(block, dict) and block.get("gauge") is not None:
+                problems.append(f"{where}.gauge: must be null under radar truth")
+        if "gauge_check" not in report:
+            problems.append("gauge_check: missing (use null, never absent)")
+        elif report["gauge_check"] is not None:
+            _check_block(
+                report["gauge_check"], _GAUGE_CHECK, "gauge_check", problems,
+            )
+        if isinstance(report.get("methods"), dict):
+            _check_block(
+                report["methods"].get("radar_rule"), _RADAR_RULE,
+                "methods.radar_rule", problems,
+            )
 
     for key in ("windows", "headline", "reliability", "raining_now",
                 "stations", "events", "methods", "thresholds"):
@@ -2769,10 +3194,11 @@ def validate_report(report: Any) -> list[str]:
                     continue
                 if event.get("outcome") not in ("hit", "false_alarm"):
                     problems.append(f"{where}.outcome: expected 'hit' or 'false_alarm'")
-                onset = event.get("gauge_onset_utc")
+                name = "radar_onset_utc" if by_radar else "gauge_onset_utc"
+                onset = event.get(name)
                 error = event.get("lead_error_min")
                 if onset is not None and _parse_ts(onset) is None:
-                    problems.append(f"{where}.gauge_onset_utc: not an ISO timestamp")
+                    problems.append(f"{where}.{name}: not an ISO timestamp")
                 if error is not None and (
                     isinstance(error, bool) or not isinstance(error, (int, float))
                 ):
@@ -2925,6 +3351,10 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     omitted, so a reader can tell the difference between a number that is
     zero and a number that does not exist.
     """
+    by_radar = report_truth(report) == TRUTH_RADAR
+    truths = (("Radar truth", "radar"), ("Gauge truth", "gauge"))
+    if by_radar:
+        truths = (("Served models, held against the radar", "radar"),)
     lines: list[str] = []
     add = lines.append
     add("# How good are we?")
@@ -2944,14 +3374,22 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     add("## Windows")
     add("")
     radar_window = windows.get("radar")
-    if radar_window:
+    if radar_window and by_radar:
+        add(f"- **Radar**: {radar_window['from']} → {radar_window['to']}, "
+            f"{radar_window['events']:,} rain starts, "
+            f"{radar_window['points']:,} decision rows.")
+    elif by_radar:
+        add("- **Radar**: not measured.")
+    elif radar_window:
         add(f"- **Radar corpus**: {radar_window['from']} → {radar_window['to']}, "
             f"{radar_window['events']:,} events, "
             f"{radar_window['points']:,} verified forecast/observation pairs.")
     else:
         add("- **Radar corpus**: not measured.")
     gauge_window = windows.get("gauge")
-    if gauge_window:
+    if by_radar:
+        pass
+    elif gauge_window:
         add(f"- **Gauge corpus**: {gauge_window['from']} → {gauge_window['to']}, "
             f"{gauge_window['events']:,} events, "
             f"{gauge_window['stations']:,} stations.")
@@ -2969,7 +3407,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     reliability_headline = headline.get("reliability") or {}
     add("## Headline")
     add("")
-    for label, key in (("Radar truth", "radar"), ("Gauge truth", "gauge")):
+    for label, key in truths:
         block = reliability_headline.get(key)
         if block:
             add(f"- **{label}**: at {block['lead_min']} min we said "
@@ -2989,9 +3427,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"{warnings['misses']:,} misses"
             + (f", {pending:,} still pending (window not closed)"
                if pending else "")
-            + (f", {warnings['unscorable']:,} unscorable (gauge gap)"
+            + (f", {warnings['unscorable']:,} unscorable "
+               f"({'radar' if by_radar else 'gauge'} gap)"
                if warnings.get("unscorable") else "")
-            + (f", {warnings['uncovered_onsets']:,} gauge onsets outside "
+            + (f", {warnings['uncovered_onsets']:,} "
+               f"{'radar' if by_radar else 'gauge'} onsets outside "
                f"any decision run (not scored)"
                if warnings.get("uncovered_onsets") else "")
             + f". POD {_num(warnings['pod'])}, FAR {_num(warnings['far'])}. "
@@ -3000,6 +3440,14 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             f"(positive = late).")
     else:
         add("- **Warnings**: not measured.")
+    if by_radar:
+        check = report.get("gauge_check")
+        add(
+            f"- **Rain gauges**: confirmed {check['confirmed']:,} of "
+            f"{check['warnings']:,} of these warnings "
+            f"({_pct(check['share'])})." if check
+            else "- **Rain gauges**: not measured."
+        )
     margin = headline.get("persistence_margin")
     if margin:
         add(f"- **Against persistence** at +{margin['horizon_min']} min: CSI "
@@ -3012,7 +3460,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
 
     add("## Reliability")
     add("")
-    for label, key in (("Radar truth", "radar"), ("Gauge truth", "gauge")):
+    for label, key in truths:
         curves = (report.get("reliability") or {}).get(key)
         add(f"### {label}")
         add("")
@@ -3044,11 +3492,15 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     add("")
     raining = report.get("raining_now")
     if raining:
-        add(f"Over {raining['n_slots']:,} gauge slots "
+        slots, alone = (
+            ("readings", "newest image at hand") if by_radar
+            else ("gauge slots", "raw radar observation")
+        )
+        add(f"Over {raining['n_slots']:,} {slots} "
             f"({raining['from']} → {raining['to']}): the served answer agreed "
             f"{_pct(raining['agreement'])} of the time "
             f"(POD {_num(raining['pod'])}, FAR {_num(raining['far'])}); the "
-            f"raw radar observation alone agreed "
+            f"{alone} alone agreed "
             f"{_pct(raining['observation_agreement'])}.")
     else:
         add("Not measured.")
@@ -3058,12 +3510,13 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     add("")
     stations = report.get("stations")
     if stations and stations.get("features"):
-        add("| station | name | kind | rows | Brier (gauge) | warnings | POD | FAR | now agrees |")
+        truth = report_truth(report)
+        add(f"| station | name | kind | rows | Brier ({truth}) | warnings | POD | FAR | now agrees |")
         add("|---|---|---|---:|---:|---:|---:|---:|---:|")
         for feature in stations["features"]:
             p = feature["properties"]
             add(f"| `{p['station_id']}` | {p['name']} | {p['kind'] or '—'} | "
-                f"{p['n_events']:,} | {_num(p['brier_gauge'], 4)} | "
+                f"{p['n_events']:,} | {_num(p[f'brier_{truth}'], 4)} | "
                 f"{p['warnings']:,} | {_num(p['warn_pod'])} | "
                 f"{_num(p['warn_far'])} | "
                 f"{_pct(p['raining_now_agreement'])} |")
@@ -3081,7 +3534,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             add(f"| {event['warned_at_utc']} | {event['name']} "
                 f"(`{event['station_id']}`) | {_num(event['eta_min'], 0)} min | "
                 f"{_pct(event['p_rain'], 0)} | "
-                f"{event['gauge_onset_utc'] or '—'} | {event['outcome']} | "
+                f"{event['radar_onset_utc' if by_radar else 'gauge_onset_utc'] or '—'}"
+                f" | {event['outcome']} | "
                 f"{_num(event['lead_error_min'], 1)} min |")
     else:
         add("Not measured.")
@@ -3093,6 +3547,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     if methods:
         rule = methods["subscriber_rule"]
         ages = methods["frame_age_range_min"]
+        if by_radar:
+            add(f"- Rain: {methods['radar_wet_rule']}.")
         add(f"- Wet gauge slot: {methods['gauge_wet_rule']}.")
         add(f"- Onset: {methods['onset_rule']}.")
         add(f"- Forecast threshold: {methods['threshold_mm_h']} mm/h.")
@@ -3103,7 +3559,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         # re-running this rule or by counting what the rows already said.
         source = rule.get("threshold_source")
         probability = {
-            "postprocess": "the gauge-trained post-processed probability",
+            "postprocess": (
+                f"the {report_truth(report)}-trained post-processed probability"
+            ),
             "curve": "the served curve-calibrated probability",
         }.get(str(rule.get("probability")), None)
         add(f"- Subscriber rule: warn at {rule['threshold_pct']:.0f} % of rain "
@@ -3155,6 +3613,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             add(f"- Pending: {methods['pending_rule']}.")
         if methods.get("unscorable_rule"):
             add(f"- Unscorable: {methods['unscorable_rule']}.")
+        if by_radar:
+            add(f"- Raining now: {methods['raining_now_rule']}.")
+            add(f"- Rain gauges: {methods['gauge_check_rule']}.")
         add(f"- Sources: {methods['sources']['radar']}; "
             f"{methods['sources']['gauges']}.")
     else:
@@ -3196,10 +3657,11 @@ def render_markdown(report: Mapping[str, Any]) -> str:
                 f"{row.get('false_alarms', 0):,} | {row.get('misses', 0):,} | "
                 f"{_range(row.get('radar_plateau'))} | "
                 f"{_yes_no(row.get('agrees_with_radar'))} |")
-        add("")
-        add("The radar column is a self-consistency check — the composite "
-            "scoring its own forecast — not independent truth. The gauge "
-            "pick is the one that ships.")
+        if not by_radar:
+            add("")
+            add("The radar column is a self-consistency check — the composite "
+                "scoring its own forecast — not independent truth. The gauge "
+                "pick is the one that ships.")
     else:
         add("Not measured.")
     add("")

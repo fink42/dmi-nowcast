@@ -12,6 +12,7 @@
  * It answers the same questions with the same conventions, so it also remains
  * a complete substitute when the grids are unavailable.
  */
+import { parseTruth, type Truth } from '$lib/i18n/truth';
 import { apiUrl, NoDataError } from './manifest';
 import type { PointForecast, RainSample } from './sampler';
 
@@ -69,6 +70,11 @@ interface ForecastPointResponse {
 	 * by omitting it.
 	 */
 	probability_source?: 'postprocess' | 'curve' | null;
+	/**
+	 * What the model behind `p_post` was fitted against. Additive: absent
+	 * from an older sidecar, and absent means the rain gauges.
+	 */
+	served_truth?: Truth | null;
 	/** When the model behind `p_post` was fitted; null without one. */
 	postprocess_fitted_at_utc?: string | null;
 	confidence: number | null;
@@ -123,6 +129,7 @@ export async function fetchPointForecast(
 		confidence: body.confidence,
 		calibrated: body.calibrated,
 		probabilitySource: body.probability_source ?? 'curve',
+		servedTruth: parseTruth(body.served_truth),
 		source: 'server'
 	};
 }
@@ -152,6 +159,7 @@ export function withServedProbabilities(
 			return served ? { ...lead, pRain: served.pRain, pPost: served.pPost ?? null } : lead;
 		}),
 		probabilitySource: server.probabilitySource ?? 'curve',
+		servedTruth: server.servedTruth ?? 'gauge',
 		confidence: server.confidence ?? client.confidence,
 		calibrated: server.calibrated
 	};
