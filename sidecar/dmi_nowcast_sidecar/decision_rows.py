@@ -74,6 +74,75 @@ def column_template(template: str) -> Callable[[int], str]:
 
 
 
+class _Superseded:
+    """Which rows of a file some file read before it already has.
+
+    The loader reads the LAST directory first, so by the time an earlier
+    one comes up its rows that lose the tie are known and can be dropped
+    before anything is computed for them. A model filling in a season of
+    rows that a write-back then replaced was nearly the whole running time
+    of the quality build (549 of 629 s, 2026-12-26).
+
+    Keys are ``(radar_ts, station_id)`` as one int64, kept per UTC day
+    because a file rarely spans more than a few. A row without a frame
+    stamp is never dropped here; the merge decides about it.
+    """
+
+    #: Room for this many places in a key. Microseconds since 1970 times
+    #: this stays inside an int64 until the year 2041.
+    STRIDE = 4096
+    _DAY_US = 86_400_000_000
+
+    def __init__(self) -> None:
+        self._codes: dict[str, int] = {}
+        self._days: dict[int, np.ndarray] = {}
+        self.dropped = 0
+
+    def new_rows(self, table: Any) -> np.ndarray | None:
+        """Indices of the rows to keep, or ``None`` for all of them."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        encoded = pc.dictionary_encode(pc.fill_null(
+            table.column("station_id").cast(pa.string()), "",
+        ).combine_chunks())
+        if len(encoded) == 0:
+            return None
+        codes = np.array([
+            self._codes.setdefault(name, len(self._codes))
+            for name in encoded.dictionary.to_pylist()
+        ], dtype=np.int64)
+        if len(self._codes) > self.STRIDE:
+            # More places than a key has room for: leave it to the merge.
+            return None
+        stamps = table.column("radar_ts").cast(pa.timestamp("us", tz="UTC"))
+        known = np.asarray(
+            pc.is_valid(stamps).to_numpy(), dtype=bool,
+        )
+        radar = np.asarray(
+            pc.fill_null(stamps.cast(pa.int64()), 0).to_numpy(),
+            dtype=np.int64,
+        )
+        keys = radar * self.STRIDE + codes[
+            np.asarray(encoded.indices.to_numpy(zero_copy_only=False))
+        ]
+        days = radar // self._DAY_US
+        lost = np.zeros(keys.size, dtype=bool)
+        for day in np.unique(days[known]).tolist():
+            here = known & (days == day)
+            seen = self._days.get(day)
+            if seen is not None:
+                lost[here] = np.isin(keys[here], seen)
+                fresh = np.unique(keys[here & ~lost])
+                self._days[day] = np.concatenate((seen, fresh))
+            else:
+                self._days[day] = np.unique(keys[here])
+        if not lost.any():
+            return None
+        self.dropped += int(lost.sum())
+        return np.flatnonzero(~lost)
+
+
 def load_probabilities(
     directories: Sequence[Path],
     leads: Sequence[int],
@@ -98,7 +167,8 @@ def load_probabilities(
     Deduplication matches ``load_decisions`` exactly — one row per
     ``(radar_ts, station_id)``, the LAST one read winning, directories in
     the order given — so a pooled replay-plus-live read scores the same
-    rows both layers replay.
+    rows both layers replay. The files are READ last to first, so a row
+    that loses is dropped before ``derive`` sees it (:class:`_Superseded`).
 
     ``column_for`` names the probability column per lead (default
     ``p_rain_<lead>``; see :func:`column_template`). ``extra_columns`` are
@@ -155,8 +225,9 @@ def load_probabilities(
     ]
     tables: list[Any] = []
     counts = {"files": 0, "skipped": 0, "rows": 0}
-    for directory_index, directory in enumerate(directories):
-        for path in decision_parquets(Path(directory)):
+    superseded = _Superseded()
+    for directory_index, directory in reversed(list(enumerate(directories))):
+        for path in reversed(decision_parquets(Path(directory))):
             try:
                 schema = pq.read_schema(path)
             except Exception as exc:  # noqa: BLE001 — one unreadable file
@@ -180,6 +251,12 @@ def load_probabilities(
                 if log:
                     log(f"skipping {path.name}: {type(exc).__name__}: {exc}")
                 continue
+            counts["files"] += 1
+            keep_rows = superseded.new_rows(table)
+            if keep_rows is not None:
+                if keep_rows.size == 0:
+                    continue
+                table = table.take(pa.array(keep_rows))
             for name in asked:
                 if name not in names:
                     table = table.append_column(
@@ -197,7 +274,6 @@ def load_probabilities(
                 table = table.append_column("__dir", pa.array(
                     np.full(table.num_rows, directory_index, dtype=np.int32),
                 ))
-            counts["files"] += 1
             counts["rows"] += table.num_rows
             tables.append(table.cast(pa.schema([
                 ("radar_ts", pa.timestamp("us", tz="UTC")),
@@ -209,7 +285,8 @@ def load_probabilities(
     if not tables:
         raise SweepError("no decision rows found")
 
-    merged = pa.concat_tables(tables)
+    # Back in the order given: the merge below keeps the last of a key.
+    merged = pa.concat_tables(tables[::-1])
     del tables
     if stations is not None:
         keep = pc.is_in(
@@ -225,7 +302,7 @@ def load_probabilities(
     winners = merged.group_by(["radar_ts", "station_id"]).aggregate(
         [("__idx", "max")],
     )
-    duplicates = merged.num_rows - winners.num_rows
+    duplicates = superseded.dropped + merged.num_rows - winners.num_rows
     merged = merged.take(
         winners.column("__idx_max").combine_chunks(),
     ).drop_columns(["__idx"]).sort_by([

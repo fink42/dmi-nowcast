@@ -542,6 +542,10 @@ class ServedRuleDecider:
         within one, the later file) winning a tie — the rule
         ``threshold_sweep.load_decisions`` applies — sorted by station and
         frame, which is the order the replay walks.
+
+        The files are read last to first, and a key a later file already
+        gave is skipped there and then: the models are not asked about rows
+        that lose the tie, and those rows take no memory.
         """
         import pyarrow as pa
         import pyarrow.compute as pc
@@ -568,8 +572,10 @@ class ServedRuleDecider:
         ]
         parts: dict[str, list[np.ndarray]] = {}
         files = rows_loaded = 0
-        for directory in self.options.decisions_dirs:
-            for path in decision_parquets(Path(directory)):
+        #: Which of ``keys`` some later file has already answered for.
+        taken = np.zeros(keys.size, dtype=bool)
+        for directory in reversed(list(self.options.decisions_dirs)):
+            for path in reversed(decision_parquets(Path(directory))):
                 try:
                     names = set(pq.read_schema(path).names)
                 except Exception as exc:  # noqa: BLE001 — one unreadable file
@@ -600,8 +606,10 @@ class ServedRuleDecider:
                 probe = radar * stride + np.where(codes < 0, stride - 1, codes)
                 where = np.clip(np.searchsorted(keys, probe), 0, keys.size - 1)
                 hit = (codes >= 0) & (keys[where] == probe)
+                hit &= ~taken[where]
                 if not hit.any():
                     continue
+                taken[where[hit]] = True
                 index = np.flatnonzero(hit)
                 table = table.take(pa.array(index))
                 # Another model's number is not this rule's: gone before
@@ -677,7 +685,10 @@ class ServedRuleDecider:
         self.stats["files"] = files
         if not parts:
             return {"code": np.zeros(0, dtype=np.int64)}
-        merged = {key: np.concatenate(values) for key, values in parts.items()}
+        # Back in the order given, for the tie rule within one file below.
+        merged = {
+            key: np.concatenate(values[::-1]) for key, values in parts.items()
+        }
         del parts
         # Last read wins a key, then (station, frame) order: a stable sort
         # on the arrival index inside each key keeps the latest last.

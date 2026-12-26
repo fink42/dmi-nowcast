@@ -1033,3 +1033,91 @@ class TestJobWiring:
         assert summary["gauge_reliability"] is None
         # No keyword at all: the builder falls back to the corpus fit.
         assert seen == [{}]
+
+
+# --- Rows a later directory replaces ----------------------------------------
+
+
+def _overlapping(tmp_path: Path) -> list[Path]:
+    """Three trees that share rows: (frame, place) -> the value each gives."""
+    from datetime import datetime, timedelta, timezone
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    start = datetime(2026, 3, 1, 23, 40, tzinfo=timezone.utc)
+    trees = {
+        # Frames 0-5 in two files, across midnight.
+        "first": [
+            [(f, s, 0.1) for f in range(3) for s in ("a", "b")],
+            [(f, s, 0.1) for f in range(3, 6) for s in ("a", "b")],
+        ],
+        # A place the first tree lacks, a tie, and a tie inside the file.
+        "second": [[(2, "a", 0.2), (2, "c", 0.2), (4, "b", 0.2), (4, "b", 0.25)]],
+        # Wins without a value: a replaced row does not come back.
+        "third": [[(2, "a", None), (9, "a", 0.3)]],
+    }
+    out = []
+    for name, files in trees.items():
+        (tmp_path / name).mkdir()
+        out.append(tmp_path / name)
+        for i, rows in enumerate(files):
+            stamps = [start + timedelta(minutes=10 * f) for f, _, _ in rows]
+            pq.write_table(pa.table({
+                "radar_ts": pa.array(stamps, pa.timestamp("us", tz="UTC")),
+                "generated_at": pa.array(stamps, pa.timestamp("us", tz="UTC")),
+                "station_id": [s for _, s, _ in rows],
+                "action": ["none"] * len(rows),
+                "p_rain_30": pa.array([p for *_, p in rows], pa.float64()),
+            }), tmp_path / name / f"{i}.parquet")
+    return out
+
+
+def test_the_last_directory_wins_and_losers_are_never_computed(
+    tmp_path: Path,
+) -> None:
+    directories = _overlapping(tmp_path)
+    asked = 0
+
+    def _count(table):
+        nonlocal asked
+        asked += table.num_rows
+        return table
+
+    rows = load_probabilities(
+        directories, [30], derive=_count, tag_directory=True,
+    )
+    frame = (rows["radar_ts"] - rows["radar_ts"].min()) // 600
+    got = {
+        (int(f), rows["stations"][s]): (None if p != p else round(float(p), 2), int(d))
+        for f, s, p, d in zip(
+            frame, rows["station"], rows["p"][30], rows["directory"],
+        )
+    }
+    expected = {
+        (f, s): (0.1, 0) for f in range(6) for s in ("a", "b")
+    } | {
+        (2, "a"): (None, 2), (2, "c"): (0.2, 1), (4, "b"): (0.25, 1),
+        (9, "a"): (0.3, 2),
+    }
+    assert got == expected
+    # 18 rows on disk, 14 keys. Three rows lose to a later file and are
+    # dropped unasked; the tie inside one file is settled in the merge.
+    assert rows["rows"] == 14
+    assert rows["duplicates"] == 4
+    assert asked == 15
+    assert rows["files"] == 4
+
+
+def test_more_places_than_a_key_holds_still_loads(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from dmi_nowcast_sidecar import decision_rows
+
+    directories = _overlapping(tmp_path)
+    before = load_probabilities(directories, [30])
+    monkeypatch.setattr(decision_rows._Superseded, "STRIDE", 1)
+    after = load_probabilities(directories, [30])
+    assert after["rows"] == before["rows"]
+    assert after["duplicates"] == before["duplicates"]
+    np.testing.assert_array_equal(after["p"][30], before["p"][30])
