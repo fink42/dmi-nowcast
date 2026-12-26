@@ -22,7 +22,14 @@ export interface PushPayload {
 	url: string;
 	tag: string;
 	sentUtc: string;
+	/** The ensemble's minutes until rain, as whole minutes. */
 	etaMin: number | null;
+	/**
+	 * The minutes the title names when the served model could state them; null
+	 * when it could not, or from an older sidecar, and the title then names
+	 * `etaMin`. The title is written by the sidecar either way.
+	 */
+	arrivalMin: number | null;
 	pPct: number | null;
 	leadMin: number | null;
 	intensityMmH: number | null;
@@ -92,6 +99,7 @@ export function parsePushPayload(data: unknown): PushPayload | null {
 		tag: str(data.tag) ?? 'rain-incoming',
 		sentUtc: str(data.sent_utc) ?? '',
 		etaMin: num(data.eta_min),
+		arrivalMin: num(data.arrival_min),
 		pPct: num(data.p_pct),
 		leadMin: num(data.lead_min),
 		intensityMmH: num(data.intensity_mm_h),

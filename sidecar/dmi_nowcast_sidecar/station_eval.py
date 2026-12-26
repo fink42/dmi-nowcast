@@ -80,6 +80,7 @@ from typing import Any, Sequence
 import structlog
 
 from dmi_nowcast_core import postprocess as core_postprocess
+from dmi_nowcast_core.arrival import point_arrival_min
 from dmi_nowcast_core.warning_score import (
     DECISION_COLUMNS,
     align_decision_table,
@@ -752,6 +753,20 @@ class StationEvalService:
                 )
                 if onset is not None and obs.p_onset is None:
                     onset_fallbacks += 1
+                # Off the percentages this row stores, and only where a
+                # warning's text would come from them too.
+                arrival = (
+                    None
+                    if self.config.push.probability_source != "postprocess"
+                    else point_arrival_min(
+                        {
+                            lead_: extras[core_postprocess.post_column(lead_)]
+                            for lead_ in products.leads_min
+                            if core_postprocess.post_column(lead_) in extras
+                        },
+                        always=True,
+                    )
+                )
                 before = self._states.get(station, INITIAL_STATE)
                 decision = Decision(before, "none") if mismatch else evaluate(
                     before,
@@ -797,6 +812,11 @@ class StationEvalService:
                 # beside the rule it was taken under — see
                 # ``warning_score.DECISION_COLUMNS``.
                 "threshold_pct": None if mismatch else threshold_pct,
+                # What a warning sent on this row would have said — on every
+                # row, not only the warned ones, because the quality report
+                # decides again under the rule of the day and may warn on
+                # another row than this cycle did.
+                "arrival_min": arrival,
                 # Additive (Phase H): the features the nightly refit
                 # trains on and the probability the decision above was
                 # actually taken on. Unknown to every existing reader,

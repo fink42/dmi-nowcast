@@ -196,6 +196,7 @@ export interface VerifiedEvent {
 	station_id: string;
 	name: string;
 	warned_at_utc: string;
+	/** The minutes until rain the warning stated. */
 	eta_min: number;
 	p_rain: number;
 	gauge_onset_utc: string | null;

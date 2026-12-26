@@ -256,6 +256,46 @@ describe('headlineDecision', () => {
 		});
 	});
 
+	describe('with the served model’s arrival', () => {
+		const dry = series(0, 0, 0, 0);
+
+		it('names the model’s minutes instead of the ensemble’s', () => {
+			expect(headlineDecision(34, dry, after(0), 23.3)).toEqual({ kind: 'eta', etaMin: 23.3 });
+			expect(headlineDecision(34, [], after(0), 23.3)).toEqual({ kind: 'eta', etaMin: 23.3 });
+		});
+
+		it('does not say “no rain” over bars that say 50 % or more', () => {
+			expect(headlineDecision(null, dry, after(0), 41)).toEqual({ kind: 'eta', etaMin: 41 });
+			expect(headlineDecision(null, [], after(0), 41)).toEqual({ kind: 'eta', etaMin: 41 });
+		});
+
+		it('has no say in whether it is raining now', () => {
+			expect(headlineDecision(34, series(2, 2, 0), after(5), 23).kind).toBe('raining-now');
+			expect(headlineDecision(0, [], after(5), 23).kind).toBe('raining-now');
+			// A model arrival that has run out is not rain falling, either.
+			expect(headlineDecision(null, [], after(5), 0).kind).toBe('no-rain');
+			expect(headlineDecision(null, dry, after(5), 0).kind).toBe('no-rain');
+		});
+
+		it('leaves the answer to the rest of the rule once it has run out', () => {
+			expect(headlineDecision(12, dry, after(5), 0)).toEqual({ kind: 'eta', etaMin: 12 });
+			// No ensemble ETA: the field's next wet step, 25 min from now.
+			const next = headlineDecision(null, series(0, 0, 0, 3), after(5), 1);
+			expect(next.kind).toBe('eta');
+			expect(next.etaMin).toBeCloseTo(25, 9);
+		});
+
+		it('changes nothing where none is stated', () => {
+			for (const eta of [null, 0, 1.5, 12]) {
+				for (const field of [[], dry, series(3, 0.1, 0, 4), series(2, 2, 0)]) {
+					expect(headlineDecision(eta, field, after(5), null)).toEqual(
+						headlineDecision(eta, field, after(5))
+					);
+				}
+			}
+		});
+	});
+
 	it('never lets an unreadable field assert anything on its own', () => {
 		// Every step nodata: the field says nothing, so the ensemble answers.
 		const blind = series(null, null, null);
@@ -470,8 +510,19 @@ describe('pointClock', () => {
 		expect(clock.radarAgeMin).toBe(11);
 	});
 
+	it('counts the arrival from the cycle its percentages came from', () => {
+		// The server had already moved on to B when it was asked.
+		const mixed = { ...forecastA, arrivalMin: 15, arrivalFromUtc: manifestB.generated_at_utc };
+		expect(pointClock(mixed, manifestB, now)).toMatchObject({ etaNow: 14, arrivalNow: 14 });
+		// Without its own stamp it counts from the forecast's.
+		expect(pointClock({ ...forecastA, arrivalMin: 15 }, manifestB, now).arrivalNow).toBe(9);
+		// A forecast without the field (an older sidecar) has none.
+		expect(pointClock(forecastA, manifestB, now).arrivalNow).toBeNull();
+	});
+
 	it('has no ETA without a forecast', () => {
-		expect(pointClock(null, manifestB, now)).toEqual({ etaNow: null, radarAgeMin: 11 });
-		expect(pointClock(null, null, now)).toEqual({ etaNow: null, radarAgeMin: null });
+		const none = { etaNow: null, arrivalNow: null };
+		expect(pointClock(null, manifestB, now)).toEqual({ ...none, radarAgeMin: 11 });
+		expect(pointClock(null, null, now)).toEqual({ ...none, radarAgeMin: null });
 	});
 });

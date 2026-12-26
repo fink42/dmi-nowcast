@@ -48,6 +48,14 @@ describe('parsePushPayload', () => {
 		});
 	});
 
+	it('reads the arrival, and its absence from an older sidecar as null', () => {
+		const p = parsePushPayload({ ...raw, eta_min: 34, arrival_min: 23 });
+		expect(p).toMatchObject({ etaMin: 34, arrivalMin: 23 });
+		expect(parsePushPayload(raw)?.arrivalMin).toBeNull();
+		// The title is the sidecar's own and is shown as it came.
+		expect(notificationFromPayload(p!).title).toBe('Regn på vej');
+	});
+
 	it('accepts a test payload', () => {
 		expect(parsePushPayload({ ...raw, type: 'test' })?.type).toBe('test');
 	});

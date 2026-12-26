@@ -52,6 +52,7 @@ import numpy as np
 import structlog
 
 from dmi_nowcast_core import postprocess as core_postprocess
+from dmi_nowcast_core.arrival import point_arrival_min
 from dmi_nowcast_core.postprocess import PostprocessModel
 from dmi_nowcast_core.warning_score import MODEL_ONSET_COLUMN, MODEL_WET_COLUMN
 
@@ -681,6 +682,22 @@ class CyclePostprocess:
             return None
         index = self.index_of(lat, lon)
         return None if index is None else values[index]
+
+    def arrival_min(
+        self, lat: float, lon: float, *, always: bool = False,
+    ) -> float | None:
+        """Minutes until rain at a point, from ``p_post``, or None.
+
+        The number people read, see :mod:`dmi_nowcast_core.arrival`; no
+        decision is taken on it. ``always`` is for a warning being sent.
+        """
+        index = self.index_of(lat, lon)
+        if index is None:
+            return None
+        return point_arrival_min(
+            {lead: values[index] for lead, values in self.p_post.items()},
+            always=always,
+        )
 
     def columns(self, lat: float, lon: float) -> dict[str, Any]:
         """Everything about a point, as decision-row columns.

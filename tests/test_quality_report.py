@@ -570,7 +570,7 @@ class TestBoundedReads:
         """The report scores warnings; the per-lead columns are the sweep's."""
         assert DECISION_COLUMNS_READ == (
             "radar_ts", "generated_at", "station_id", "p_rain", "eta_min",
-            "observed_mm_h", "forecast_now_mm_h", "action",
+            "observed_mm_h", "forecast_now_mm_h", "action", "arrival_min",
         )
         for column in ("intensity_mm_h", "armed_after", "streak_after"):
             assert column not in DECISION_COLUMNS_READ
@@ -1388,6 +1388,37 @@ class TestDecisions:
         assert hit["gauge_onset_utc"] is not None
         assert hit["lead_error_min"] is not None
         assert hit["name"] in ("Køge", "Aarhus Syd", "Skagen Fyr")
+
+    @pytest.mark.parametrize("hook", [False, True])
+    def test_the_lead_is_graded_on_the_minutes_the_warning_stated(
+        self, full_inputs: QualityInputs, hook: bool,
+    ) -> None:
+        """``arrival_min`` where the row has it, ``eta_min`` where not.
+
+        01:50 warned "20 min" for rain at 02:10. With an arrival of 14 on
+        that row the warning is 6 minutes off, whichever way the warnings
+        were decided; the 03:40 one has none and keeps its error of 0.
+        """
+        first, second = (DAY + timedelta(minutes=m) for m in (110, 220))
+        rows = decision_rows(live=True)
+        for row in rows:
+            if row["station_id"] == "06180" and row["generated_at"] == first:
+                row["arrival_min"] = 14.0
+        write_live_eval(full_inputs.corpus_dir, rows)
+        inputs = full_inputs if not hook else replace(
+            full_inputs, decide_warnings=lambda rows: {
+                "06180": [(first, 20.0, 0.8), (second, 30.0, 0.8)],
+            },
+        )
+        report = build_quality_report(inputs)
+        events = {
+            e["warned_at_utc"]: e for e in report["events"]
+            if e["station_id"] == "06180"
+        }
+        assert events[_iso_z(first)]["eta_min"] == pytest.approx(14.0)
+        assert events[_iso_z(first)]["lead_error_min"] == pytest.approx(-6.0)
+        assert events[_iso_z(second)]["eta_min"] == pytest.approx(30.0)
+        assert events[_iso_z(second)]["lead_error_min"] == pytest.approx(0.0)
 
     def test_events_are_capped_at_twenty(self, tmp_path: Path) -> None:
         corpus_dir = tmp_path / "corpus"

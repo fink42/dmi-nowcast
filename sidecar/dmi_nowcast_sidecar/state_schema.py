@@ -252,6 +252,13 @@ class ForecastPointResponse(BaseModel):
     # Minutes from now until rain reaches the pixel; null when no rain is
     # expected within the forecast horizon (NaN in the ETA grid).
     eta_min: float | None
+    # Minutes from now until rain as people should read it: the moment half
+    # of the 60-minute ``p_post`` has been used up
+    # (``dmi_nowcast_core.arrival``). Null unless a model with a 10-minute
+    # lead spoke for this point and puts the longest lead at 50 % or more; a
+    # consumer then shows ``eta_min``. Both count from ``generated_at_utc``.
+    # Additive, so pinned clients are unaffected.
+    arrival_min: float | None = None
     # Ensemble-median rain rate at the pixel's ETA step; null with no ETA.
     intensity_mm_h: float | None
     # OBSERVED rain rate at the point (p90 over the 1 km disc around it, in

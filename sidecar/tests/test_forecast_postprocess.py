@@ -34,6 +34,7 @@ Synthetic throughout: no radar, no STEPS, no network.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -44,6 +45,7 @@ from fastapi.testclient import TestClient
 pytest.importorskip("pyarrow")
 
 from dmi_nowcast_core import postprocess as pp
+from dmi_nowcast_core.arrival import point_arrival_min
 from dmi_nowcast_core.geo import GridIndex
 from dmi_nowcast_core.national import NationalProducts
 from dmi_nowcast_core.product_pairs import nearest_radar_km
@@ -405,6 +407,37 @@ class TestPointTheCycleScored:
             assert expected is not None
             assert served[lead] == pytest.approx(expected)
 
+    def test_the_arrival_is_read_off_the_percentages_served_beside_it(
+        self, minimal_config: Config,
+    ) -> None:
+        """What the browser computes from ``per_lead`` is this number."""
+        engine = _engine(minimal_config)
+        lat, lon = IN_CYCLE[1]
+        example = {10: 0.1, 20: 0.3, 30: 0.6, 45: 0.8, 60: 0.8}
+
+        def ask(p_post: dict) -> dict:
+            engine._postprocess_latest = replace(
+                engine._postprocess_latest,
+                p_post={lead: (0.0, p) for lead, p in p_post.items()},
+            )
+            with _client(minimal_config, engine) as client:
+                return client.get(
+                    "/forecast", params={"lat": lat, "lon": lon},
+                ).json()
+
+        body = ask(example)
+        assert body["arrival_min"] == pytest.approx(23.333, abs=1e-3)
+        assert body["arrival_min"] == point_arrival_min(_per_lead(body))
+        # ``eta_min`` is the ensemble's, and is not touched.
+        assert body["eta_min"] == pytest.approx(
+            float(engine.national_latest[0].eta_min[0, 0]),
+        )
+        # Under 50 % at the longest lead none is stated.
+        assert ask({k: p / 2 for k, p in example.items()})["arrival_min"] is None
+        # Nor from a model that starts at 20 minutes.
+        older = {k: p for k, p in example.items() if k != 10}
+        assert ask(older)["arrival_min"] is None
+
     def test_the_reuse_is_a_lookup_not_a_recomputation(
         self, minimal_config: Config,
     ) -> None:
@@ -655,6 +688,7 @@ class TestWithoutAModel:
             ).json()
         assert body["probability_source"] == "curve"
         assert body["postprocess_fitted_at_utc"] is None
+        assert body["arrival_min"] is None
         assert all(value is None for value in _per_lead(body).values())
         assert all(e["p_rain"] is not None for e in body["per_lead"])
 

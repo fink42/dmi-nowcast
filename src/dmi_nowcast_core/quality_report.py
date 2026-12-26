@@ -254,7 +254,7 @@ RADAR_POINT_SET = "calibration_points_v2"
 #: between hundreds of megabytes and gigabytes. Pinned by a test.
 DECISION_COLUMNS_READ: tuple[str, ...] = (
     "radar_ts", "generated_at", "station_id", "p_rain", "eta_min",
-    "observed_mm_h", "forecast_now_mm_h", "action",
+    "observed_mm_h", "forecast_now_mm_h", "action", "arrival_min",
 )
 
 
@@ -1551,6 +1551,36 @@ def _slot_ends(stamps: Sequence[datetime | None]) -> list[datetime | None]:
     return _datetimes(ends)
 
 
+def _stated_arrivals(
+    rows: Sequence[dict],
+    parsed: Sequence[datetime | None],
+    station_of: Sequence[str],
+    wanted: set[tuple[str, datetime]],
+) -> dict[tuple[str, datetime], float]:
+    """``{(station, generated_at): arrival_min}`` for the ``wanted`` rows.
+
+    Asked for the warnings only. A map over every row would hold a season
+    of tuples to answer a few thousand lookups.
+    """
+    if not wanted:
+        return {}
+    if isinstance(rows, DecisionRows):
+        values = rows.columns["arrival_min"]
+    else:
+        values = np.array(
+            [
+                np.nan if row.get("arrival_min") is None
+                else float(row["arrival_min"]) for row in rows
+            ], dtype=np.float64,
+        )
+    out: dict[tuple[str, datetime], float] = {}
+    for i in np.flatnonzero(np.isfinite(values)).tolist():
+        key = (station_of[i], parsed[i])
+        if key in wanted:
+            out[key] = float(values[i])
+    return out
+
+
 def _score_decisions(
     rows: Sequence[dict], inputs: QualityInputs,
 ) -> _Scoreboard:
@@ -1690,6 +1720,22 @@ def _score_decisions(
             p_rain_at[(station, stamp)] = (
                 None if row.get("p_rain") is None else float(row["p_rain"])
             )
+
+    # The minutes a warning is graded on are the minutes its text said:
+    # ``arrival_min`` where the row has it, ``eta_min`` where it does not.
+    stated = _stated_arrivals(
+        rows, parsed, station_of,
+        {
+            (station, sent)
+            for station, items in warnings_by_station.items()
+            for sent, _eta, _clear in items
+        },
+    )
+    for station, items in warnings_by_station.items():
+        warnings_by_station[station] = [
+            (sent, stated.get((station, sent), eta), clear)
+            for sent, eta, clear in items
+        ]
 
     # An onset is only a miss where a decision could have caught it. The
     # gauge archive is backfilled months deep; the decision rows cover the
@@ -1867,6 +1913,7 @@ def _score_decisions(
             events.append({
                 "station_id": station,
                 "warned_at_utc": _iso(warning.sent_utc),
+                # The minutes the warning stated (see ``stated`` above).
                 "eta_min": _round(warning.eta_min, 3),
                 # The probability the rule FIRED ON, which since the
                 # served rule is re-decided here is ``p_post`` wherever

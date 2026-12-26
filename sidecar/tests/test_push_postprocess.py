@@ -1511,6 +1511,135 @@ class TestTheFanOutUsesTheModel:
         assert summary["postprocess_active"] is False
 
 
+#: The definition's own example, as one cycle's answer: home, then two
+#: points the subscription is not at. ``dmi_nowcast_core.arrival`` puts
+#: home at 23.3 min; the ``_Sample`` ETA is 25.
+EXAMPLE = {
+    10: (0.1, 0.0, 0.0), 20: (0.3, 0.0, 0.0), 30: (0.6, 0.0, 0.0),
+    45: (0.8, 0.0, 0.0), 60: (0.8, 0.0, 0.0),
+}
+
+
+class TestTheArrivalInTheText:
+    """``arrival_min`` words the warning and decides nothing."""
+
+    def _payloads(self, monkeypatch) -> list[dict]:
+        sent: list[dict] = []
+        monkeypatch.setattr(
+            service_mod.PushService, "_fanout",
+            lambda self, pending, now_utc: (
+                sent.extend(item.payload for item in pending)
+                or {"sent": len(pending), "failed": 0,
+                    "removed": 0, "skipped": 0}
+            ),
+        )
+        return sent
+
+    def _base(self, tmp_path: Path) -> CyclePostprocess:
+        table = PostprocessTable(_write_model(tmp_path / "m.json"))
+        table.load()
+        return _cycle(table)
+
+    def test_the_warning_says_the_models_minutes(
+        self, push_config: Config, tmp_path: Path, monkeypatch,
+    ) -> None:
+        engine = _CycleStub(_pinned(self._base(tmp_path), EXAMPLE))
+        service = _service(push_config, engine, monkeypatch)
+        _subscribe(service)
+        sent = self._payloads(monkeypatch)
+        lines, _summary = _run(service)
+        assert [p["title"] for p in sent] == ["Regn på vej — ca. 23 min"]
+        assert (sent[0]["arrival_min"], sent[0]["eta_min"]) == (23, 25)
+        assert lines[0]["arrival_min"] == pytest.approx(23.333, abs=1e-3)
+        assert lines[0]["eta_min"] == 25.0
+
+    def test_it_is_stated_below_50_percent_once_the_rule_has_fired(
+        self, push_config: Config, tmp_path: Path, monkeypatch,
+    ) -> None:
+        """The website would not state one here; the warning has decided."""
+        cycle = _pinned(self._base(tmp_path), {
+            10: (0.1,) * 3, 20: (0.2,) * 3, 30: (0.46,) * 3,
+            45: (0.46,) * 3, 60: (0.48,) * 3,
+        })
+        assert cycle.arrival_min(HOME_LAT, HOME_LON) is None
+        service = _service(push_config, _CycleStub(cycle), monkeypatch)
+        _subscribe(service)
+        sent = self._payloads(monkeypatch)
+        _run(service)
+        # Half of .48 is reached at 20 + 10 * .04 / .26 = 21.5 min.
+        assert [p["arrival_min"] for p in sent] == [22]
+
+    @pytest.mark.parametrize("answer", [
+        {k: v for k, v in EXAMPLE.items() if k != 10},
+        {**EXAMPLE, 10: (None, 0.0, 0.0)},
+    ])
+    def test_a_model_without_a_10_minute_number_keeps_the_eta(
+        self, push_config: Config, tmp_path: Path, monkeypatch, answer,
+    ) -> None:
+        engine = _CycleStub(_pinned(self._base(tmp_path), answer))
+        service = _service(push_config, engine, monkeypatch)
+        _subscribe(service)
+        sent = self._payloads(monkeypatch)
+        _run(service)
+        assert [p["title"] for p in sent] == ["Regn på vej — ca. 25 min"]
+        assert sent[0]["arrival_min"] is None
+
+    def test_a_failure_costs_the_minutes_never_the_warning(
+        self, push_config: Config, tmp_path: Path, monkeypatch,
+    ) -> None:
+        def broken(self, lat, lon, *, always=False):
+            raise RuntimeError("no arrival")
+
+        monkeypatch.setattr(CyclePostprocess, "arrival_min", broken)
+        engine = _CycleStub(_pinned(self._base(tmp_path), EXAMPLE))
+        service = _service(push_config, engine, monkeypatch)
+        _subscribe(service)
+        sent = self._payloads(monkeypatch)
+        _lines, summary = _run(service)
+        assert [p["title"] for p in sent] == ["Regn på vej — ca. 25 min"]
+        assert summary["eval_errors"] == 0
+
+    def test_no_decision_moves(
+        self, push_config: Config, tmp_path: Path, monkeypatch,
+    ) -> None:
+        """One run with the arrival and one without take the same path.
+
+        A warning, the silence after it and the all-clear that retracts it:
+        the actions, everything logged about them and the stored rows are
+        the same but for the minutes themselves.
+        """
+        assert "arrival_min" not in Observation.__dataclass_fields__
+        base = self._base(tmp_path)
+        dry = {lead: (0.01,) * 3 for lead in EXAMPLE}
+        answers = [EXAMPLE, EXAMPLE, dry, dry, dry, dry, EXAMPLE]
+        runs = []
+        for name in ("with", "without"):
+            if name == "without":
+                monkeypatch.setattr(
+                    CyclePostprocess, "arrival_min",
+                    lambda self, lat, lon, *, always=False: None,
+                )
+            push_config.push.db_path = tmp_path / f"{name}.sqlite"
+            engine = _CycleStub(None)
+            service = _service(push_config, engine, monkeypatch)
+            _subscribe(service)
+            seen = []
+            for i, answer in enumerate(answers):
+                ts = RADAR_TS + timedelta(minutes=10 * i)
+                engine.postprocess_latest = _pinned(base, answer, radar_ts=ts)
+                lines, _summary = _run(service, ts)
+                line = dict(lines[0])
+                line.pop("arrival_min")
+                row = service.store.list()[0]
+                seen.append((line, row.armed, row.streak, row.notified,
+                             row.below_streak, row.all_clear_sent,
+                             row.below_since_utc, row.last_notified_utc))
+            runs.append(seen)
+        assert runs[0] == runs[1]
+        actions = [line["action"] for line, *_ in runs[0]]
+        assert actions[0] == "notify" and "all_clear" in actions
+
+
 # ---------------------------------------------------------------------------
 # 6. The cycle's point sources
 # ---------------------------------------------------------------------------
@@ -1677,11 +1806,44 @@ class TestTheLiveDecisionRows:
         # once on exactly the same inputs.
         assert {r["action"] for r in rows} == {"notify"}
 
+    def test_they_carry_the_arrival_a_warning_would_have_stated(
+        self, eval_config: Config, tmp_path: Path,
+    ) -> None:
+        table = PostprocessTable(_write_model(tmp_path / "m.json"))
+        table.load()
+        cycle = _pinned(_cycle(table), {
+            lead: (0.0, wet, 0.5 * wet)
+            for lead, (wet, *_rest) in EXAMPLE.items()
+        })
+        rows = {
+            r["station_id"]: r
+            for r in _run_station_eval(eval_config, cycle).to_pylist()
+        }
+        # 06120 is at 40 % for the hour and was not warned; its row still
+        # says what a warning would have.
+        for station in ("06180", "06120"):
+            assert rows[station]["arrival_min"] == pytest.approx(23.333, abs=1e-3)
+            assert rows[station]["eta_min"] != rows[station]["arrival_min"]
+
+    def test_the_curve_rollback_writes_no_arrival(
+        self, eval_config: Config, tmp_path: Path,
+    ) -> None:
+        """A warning then says ``eta_min``, so the row must not claim more."""
+        eval_config.push.probability_source = "curve"
+        table = PostprocessTable(_write_model(tmp_path / "m.json"))
+        table.load()
+        cycle = _pinned(
+            _cycle(table), {k: (v[0],) * 3 for k, v in EXAMPLE.items()},
+        )
+        rows = _run_station_eval(eval_config, cycle).to_pylist()
+        assert [r["arrival_min"] for r in rows] == [None, None]
+
     def test_without_a_cycle_object_the_rows_are_the_old_ones_plus_nulls(
         self, eval_config: Config,
     ) -> None:
         rows = _run_station_eval(eval_config, None).to_pylist()
         assert all(row["p_post_30"] is None for row in rows)
+        assert all(row["arrival_min"] is None for row in rows)
         assert all(row["obs_max_5km_mm_h"] is None for row in rows)
 
     def test_every_existing_reader_of_the_schema_is_untouched(

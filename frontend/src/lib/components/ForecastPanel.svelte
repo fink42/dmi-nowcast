@@ -60,7 +60,6 @@
 	 * viewer's clock.
 	 */
 	const clock = $derived(pointClock(forecast, nowcast.manifest, nowcast.now));
-	const etaNow = $derived(clock.etaNow);
 	/**
 	 * The headline and the arrival it implies, decided together and once.
 	 *
@@ -71,8 +70,17 @@
 	 * 14–24 min old whenever anyone looks, and letting it lead is what put "it
 	 * is raining here now" over a loop showing the point dry. See
 	 * `headlineDecision`.
+	 *
+	 * The minutes are the served model's arrival where it states one, and the
+	 * ensemble's ETA otherwise. The arrival is read off the probabilities, so
+	 * it lands with them, one round trip after the ETA: the headline answers
+	 * from the grids at once and can move a few minutes when they arrive.
+	 * Holding it back would leave the panel without its answer for as long as
+	 * a slow connection takes.
 	 */
-	const decision = $derived(headlineDecision(etaNow, forecast?.rainSeries ?? [], nowcast.now));
+	const decision = $derived(
+		headlineDecision(clock.etaNow, forecast?.rainSeries ?? [], nowcast.now, clock.arrivalNow)
+	);
 	const kind = $derived(decision.kind);
 	/** The wall-clock time the headline's minutes point at — null unless it is an ETA. */
 	const arrival = $derived(
@@ -87,7 +95,8 @@
 	 * curve-calibrated numbers first and swapping them for the model's a
 	 * moment later would show a number the site does not serve, and show it
 	 * moving. Everything above — headline, ETA, intensity, motion — is off
-	 * the grids and is there instantly.
+	 * the grids and is there instantly; only the headline's minutes follow the
+	 * probabilities when they land (see `decision`).
 	 */
 	const pending = $derived(point?.probabilitiesPending ?? false);
 	/**

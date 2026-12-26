@@ -62,6 +62,9 @@ describe('fetchPointForecast', () => {
 				{ leadMin: 20, pRain: null, pPost: null }
 			],
 			etaMin: 16,
+			// No model number at any lead, so no arrival either.
+			arrivalMin: null,
+			arrivalFromUtc: '2026-08-28T12:01:30+00:00',
 			intensityMmH: 2.4,
 			observedMmH: 1.2,
 			rainSeries: [
@@ -91,6 +94,22 @@ describe('fetchPointForecast', () => {
 		// An explicit null (nodata at this pixel) reads identically.
 		stubFetch(() => json({ ...BODY, observed_mm_h: null }));
 		expect((await fetchPointForecast(55.6761, 12.5683))!.observedMmH).toBeNull();
+	});
+
+	it('reads the arrival off the model’s percentages, with or without the server’s field', async () => {
+		const perLead = (p: (number | null)[]) =>
+			[10, 20, 30, 45, 60].map((lead_min, i) => ({ lead_min, p_rain: 0.9, p_post: p[i] }));
+		const example = perLead([0.1, 0.3, 0.6, 0.8, 0.8]);
+		// A sidecar that serves the model but predates `arrival_min`.
+		stubFetch(() => json({ ...BODY, per_lead: example }));
+		expect((await fetchPointForecast(55.6761, 12.5683))!.arrivalMin).toBeCloseTo(23.333, 3);
+		stubFetch(() => json({ ...BODY, per_lead: example, arrival_min: 23.333333333333332 }));
+		expect((await fetchPointForecast(55.6761, 12.5683))!.arrivalMin).toBeCloseTo(23.333, 3);
+		// An older model without a 10-minute lead: the ETA stays.
+		stubFetch(() => json({ ...BODY, per_lead: perLead([null, 0.3, 0.6, 0.8, 0.8]) }));
+		const older = (await fetchPointForecast(55.6761, 12.5683))!;
+		expect(older.arrivalMin).toBeNull();
+		expect(older.etaMin).toBe(16);
 	});
 
 	it('keeps a measured zero, which is dry rather than unknown', async () => {
@@ -207,6 +226,18 @@ describe('withServedProbabilities', () => {
 		expect(merged.motion).toBe(client.motion);
 		expect(merged.etaMin).toBe(14);
 		expect(merged.source).toBe('client');
+	});
+
+	it('takes the arrival with the stamp it counts from, not the client’s', () => {
+		const merged = withServedProbabilities(
+			{ ...client, generatedAtUtc: '2026-08-28T12:01:30+00:00' },
+			{ ...server, arrivalMin: 9, arrivalFromUtc: '2026-08-28T12:06:30+00:00' }
+		);
+		expect(merged.arrivalMin).toBe(9);
+		expect(merged.arrivalFromUtc).toBe('2026-08-28T12:06:30+00:00');
+		expect(merged.generatedAtUtc).toBe('2026-08-28T12:01:30+00:00');
+		// An answer without one leaves the panel on the ETA.
+		expect(withServedProbabilities(client, server).arrivalMin).toBeNull();
 	});
 
 	it('matches leads by value, never by position', () => {

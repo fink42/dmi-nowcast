@@ -13,6 +13,7 @@
  * a complete substitute when the grids are unavailable.
  */
 import { parseTruth, type Truth } from '$lib/i18n/truth';
+import { arrivalMin } from './arrival';
 import { apiUrl, NoDataError } from './manifest';
 import type { PointForecast, RainSample } from './sampler';
 
@@ -44,6 +45,12 @@ interface ForecastPointResponse {
 	calibration_fitted_at: string | null;
 	per_lead: ForecastPointLead[];
 	eta_min: number | null;
+	/**
+	 * The arrival the server read off `p_post`. Additive, and not used here:
+	 * the mapping below computes it from the same percentages, so it is also
+	 * there from a sidecar that serves the model but not yet this field.
+	 */
+	arrival_min?: number | null;
 	intensity_mm_h: number | null;
 	/**
 	 * Additive: absent from a sidecar older than the observation product. An
@@ -120,6 +127,12 @@ export async function fetchPointForecast(
 			pPost: l.p_post ?? null
 		})),
 		etaMin: body.eta_min,
+		// From the model's percentages only. The curve's are another number,
+		// and `pPost` is null at every lead where the model did not speak.
+		arrivalMin: arrivalMin(
+			body.per_lead.map((l) => ({ leadMin: l.lead_min, p: l.p_post ?? null }))
+		),
+		arrivalFromUtc: body.generated_at_utc ?? null,
 		intensityMmH: body.intensity_mm_h,
 		observedMmH: body.observed_mm_h ?? null,
 		rainSeries: rainSeriesOf(body.forecast_mm_h),
@@ -140,8 +153,9 @@ export async function fetchPointForecast(
  * Everything positional stays the client's: it read the same pixel out of the
  * same cycle's grids, and it carries the motion vector and the deterministic
  * rain series the endpoint does not serve. Only the per-lead probabilities,
- * the source label, the calibration flag and the confidence scalar come
- * across — the things the server knows and the grids do not.
+ * the arrival read off them with the stamp it counts from, the source label,
+ * the calibration flag and the confidence scalar come across — the things the
+ * server knows and the grids do not.
  *
  * Leads are matched by value, not by position: the two paths read the same
  * manifest, but a cycle that served a lead to one and not the other must lose
@@ -158,6 +172,8 @@ export function withServedProbabilities(
 			const served = byLead.get(lead.leadMin);
 			return served ? { ...lead, pRain: served.pRain, pPost: served.pPost ?? null } : lead;
 		}),
+		arrivalMin: server.arrivalMin ?? null,
+		arrivalFromUtc: server.arrivalFromUtc ?? null,
 		probabilitySource: server.probabilitySource ?? 'curve',
 		servedTruth: server.servedTruth ?? 'gauge',
 		confidence: server.confidence ?? client.confidence,

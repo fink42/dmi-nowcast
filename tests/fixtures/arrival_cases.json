@@ -1,0 +1,83 @@
+{
+	"about": "Shared by tests/test_arrival.py and frontend/src/lib/nowcast/arrival.test.ts. `p` maps lead minutes to P(rain within the lead); null is a lead without a number. `stated` is the arrival people are shown, `always` the one a notification carries; minutes, null for none.",
+	"cases": [
+		{
+			"name": "the example of the definition",
+			"p": { "10": 0.1, "20": 0.3, "30": 0.6, "45": 0.8, "60": 0.8 },
+			"stated": 23.333333333333332,
+			"always": 23.333333333333332
+		},
+		{
+			"name": "half is reached before the first lead",
+			"p": { "10": 0.8, "20": 0.9, "30": 0.9, "45": 0.9, "60": 0.9 },
+			"stated": 5.625,
+			"always": 5.625
+		},
+		{
+			"name": "a flat curve",
+			"p": { "10": 0.6, "20": 0.6, "30": 0.6, "45": 0.6, "60": 0.6 },
+			"stated": 5,
+			"always": 5
+		},
+		{
+			"name": "half is reached exactly at a lead",
+			"p": { "10": 0.125, "20": 0.375, "30": 0.375, "45": 0.625, "60": 0.75 },
+			"stated": 20,
+			"always": 20
+		},
+		{
+			"name": "nothing until the last segment",
+			"p": { "10": 0, "20": 0, "30": 0, "45": 0, "60": 0.75 },
+			"stated": 52.5,
+			"always": 52.5
+		},
+		{
+			"name": "exactly 50 % at the longest lead is stated",
+			"p": { "10": 0, "20": 0.125, "30": 0.25, "45": 0.375, "60": 0.5 },
+			"stated": 30,
+			"always": 30
+		},
+		{
+			"name": "below 50 % at the longest lead only a notification states it",
+			"p": { "10": 0, "20": 0.125, "30": 0.25, "45": 0.375, "60": 0.4375 },
+			"stated": null,
+			"always": 27.5
+		},
+		{
+			"name": "all zero has no arrival, not even in a notification",
+			"p": { "10": 0, "20": 0, "30": 0, "45": 0, "60": 0 },
+			"stated": null,
+			"always": null
+		},
+		{
+			"name": "a model that starts at 20 minutes",
+			"p": { "20": 0.3, "30": 0.6, "45": 0.8, "60": 0.8 },
+			"stated": null,
+			"always": null
+		},
+		{
+			"name": "no number at the first lead",
+			"p": { "10": null, "20": 0.3, "30": 0.6, "45": 0.8, "60": 0.8 },
+			"stated": null,
+			"always": null
+		},
+		{
+			"name": "no number in the middle",
+			"p": { "10": 0.1, "20": 0.3, "30": null, "45": 0.8, "60": 0.8 },
+			"stated": null,
+			"always": null
+		},
+		{
+			"name": "no number at any lead",
+			"p": { "10": null, "20": null, "30": null, "45": null, "60": null },
+			"stated": null,
+			"always": null
+		},
+		{
+			"name": "no leads at all",
+			"p": {},
+			"stated": null,
+			"always": null
+		}
+	]
+}

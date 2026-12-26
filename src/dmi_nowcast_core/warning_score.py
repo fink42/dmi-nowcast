@@ -306,6 +306,14 @@ DEFAULT_COVERAGE_GAP_MIN = 20
 #: ``model_wet`` / ``model_onset`` name the models that wrote the row's
 #: ``p_post_<lead>`` / ``p_onset_<lead>`` (their ``fitted_at_utc``). Null
 #: where no model wrote one, and in every file older than the columns.
+#:
+#: ``arrival_min`` is the minutes until rain a warning sent on this row
+#: states, read off the row's ``p_post_<lead>`` (``core.arrival``, without
+#: its 50 % condition, on warned and unwarned rows alike). It is what the
+#: quality report grades the lead of a warning by; the rule and the fits
+#: read ``eta_min``. Null where the row has no arrival — no model, a model
+#: without a 10-minute lead, a replayed row, an older file — and the
+#: warning then said ``eta_min``.
 MODEL_WET_COLUMN = "model_wet"
 MODEL_ONSET_COLUMN = "model_onset"
 DECISION_COLUMNS: tuple[str, ...] = (
@@ -323,6 +331,7 @@ DECISION_COLUMNS: tuple[str, ...] = (
     "threshold_pct",
     MODEL_WET_COLUMN,
     MODEL_ONSET_COLUMN,
+    "arrival_min",
 )
 
 #: Default per-lead probability columns: the leads the national products
@@ -393,6 +402,7 @@ def decision_schema(leads_min: Iterable[int] | None = None):
         ("threshold_pct", pa.int32()),
         (MODEL_WET_COLUMN, pa.string()),
         (MODEL_ONSET_COLUMN, pa.string()),
+        ("arrival_min", pa.float32()),
     ]
     fields += [(p_rain_column(lead), pa.float32()) for lead in _leads(leads_min)]
     return pa.schema(fields)

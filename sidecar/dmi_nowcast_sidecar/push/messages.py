@@ -143,25 +143,29 @@ def rain_incoming_payload(
     lead_min: int,
     intensity_mm_h: float | None,
     sent_utc: datetime,
+    arrival_min: float | None = None,
 ) -> dict:
     """The "rain incoming at your saved point" payload.
 
-    With an ETA the headline names the minutes; without one it names the
-    lead window. The intensity clause is dropped whenever the rate is
-    missing or below the detection band — a "(~0,0 mm/t)" tells nobody
-    anything.
+    The headline names the minutes until rain: ``arrival_min``, read off
+    the served model's percentages, and where there is none ``eta_min``,
+    the ensemble's. With neither it names the lead window. Both travel in
+    the payload as they are, so a client can tell which one it was. The
+    intensity clause is dropped whenever the rate is missing or below the
+    detection band — a "(~0,0 mm/t)" tells nobody anything.
     """
     lang = _lang(lang)
     strings = _STRINGS[lang]
     pct = _round_half_up(p_rain * 100)
 
-    if eta_min is None:
+    eta_out = None if eta_min is None else _round_half_up(eta_min)
+    arrival_out = None if arrival_min is None else _round_half_up(arrival_min)
+    minutes = eta_out if arrival_out is None else arrival_out
+    if minutes is None:
         title = strings["title_window"].format(lead=lead_min)
         body_tail = strings["prob_window"].format(pct=pct)
-        eta_out: int | None = None
     else:
-        eta_out = _round_half_up(eta_min)
-        title = strings["title_eta"].format(eta=eta_out)
+        title = strings["title_eta"].format(eta=minutes)
         body_tail = strings["prob_eta"].format(lead=lead_min, pct=pct)
 
     word = _intensity_word(intensity_mm_h, lang)
@@ -187,6 +191,7 @@ def rain_incoming_payload(
             "silent": False,
             "renotify": True,
             "eta_min": eta_out,
+            "arrival_min": arrival_out,
             "p_pct": pct,
             "lead_min": lead_min,
             "intensity_mm_h": (

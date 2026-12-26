@@ -251,6 +251,26 @@ class PushService:
             return None
         return latest
 
+    def _arrival_min(self, post: Any, sub: Subscription) -> float | None:
+        """The arrival a warning to ``sub`` states, or None for the ETA's.
+
+        Always stated when the model's percentages allow it: the rule has
+        already decided that rain is coming, so the 50 % condition the
+        website puts on it does not apply. Never raises — the minutes in
+        the text must not be able to cost the warning itself.
+        """
+        if post is None:
+            return None
+        try:
+            return post.arrival_min(sub.lat, sub.lon, always=True)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "push_arrival_failed",
+                sub=sub_id(sub.endpoint),
+                error=type(exc).__name__,
+            )
+            return None
+
     def _evaluate_and_send(
         self,
         products: Any,
@@ -391,6 +411,12 @@ class PushService:
                     )
 
                     actions[decision.action] = actions.get(decision.action, 0) + 1
+                    # Read after the decision and only for its text: the
+                    # rule never sees it.
+                    arrival = (
+                        self._arrival_min(post, sub)
+                        if decision.action == "notify" else None
+                    )
                     # One line per subscription per cycle: everything needed
                     # to replay why this row did or did not get a push.
                     # Identified by the row's hashed handle only — never the
@@ -415,6 +441,9 @@ class PushService:
                         p_onset=obs.p_onset,
                         onset_threshold_pct=None if onset is None else onset[0],
                         eta_min=obs.eta_min,
+                        # What a warning's text says; null on every line
+                        # that is not a warning.
+                        arrival_min=arrival,
                         intensity_mm_h=obs.intensity_mm_h,
                         observed_mm_h=obs.observed_mm_h,
                         forecast_now_mm_h=obs.forecast_now_mm_h,
@@ -504,6 +533,7 @@ class PushService:
                                 lat=sub.lat,
                                 lon=sub.lon,
                                 eta_min=obs.eta_min,
+                                arrival_min=arrival,
                                 # The number the decision was taken on, so
                                 # the text a subscriber reads and the rule
                                 # that woke them are the same probability.

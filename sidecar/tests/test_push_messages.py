@@ -33,6 +33,7 @@ RAIN_KEYS = {
     "tag",
     "sent_utc",
     "eta_min",
+    "arrival_min",
     "p_pct",
     "lead_min",
     "intensity_mm_h",
@@ -176,6 +177,34 @@ def test_eta_rounds_half_up(eta_in: float, eta_out: int) -> None:
     payload = _rain(eta_min=eta_in)
     assert payload["eta_min"] == eta_out
     assert f"{eta_out} min" in payload["title"]
+
+
+@pytest.mark.parametrize(
+    ("lang", "title"),
+    [("da", "Regn på vej — ca. 23 min"), ("en", "Rain incoming — ~23 min")],
+)
+def test_the_title_names_the_arrival_where_there_is_one(
+    lang: str, title: str,
+) -> None:
+    """The model's arrival is what is read; the ensemble's ETA still travels."""
+    payload = _rain(lang=lang, eta_min=34.0, arrival_min=23.3)
+    assert payload["title"] == title
+    assert payload["arrival_min"] == 23
+    assert payload["eta_min"] == 34
+    # Nothing but the minutes moved.
+    old = _rain(lang=lang, eta_min=34.0)
+    assert old["arrival_min"] is None
+    assert old["title"].endswith("34 min")
+    assert {k: v for k, v in payload.items() if k not in ("title", "arrival_min")} == {
+        k: v for k, v in old.items() if k not in ("title", "arrival_min")
+    }
+
+
+def test_an_arrival_without_an_eta_names_the_minutes_not_the_window() -> None:
+    payload = _rain(lang="da", eta_min=None, arrival_min=22.5)
+    assert payload["title"] == "Regn på vej — ca. 23 min"
+    assert payload["body"].endswith("Sandsynlighed inden for 30 min: 78 %.")
+    assert payload["eta_min"] is None
 
 
 @pytest.mark.parametrize(

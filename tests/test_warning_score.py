@@ -713,7 +713,9 @@ def test_a_day_written_before_threshold_pct_reads_back_null(
     # ``threshold_pct`` field at all, and no model names either.
     old_schema = pa.schema([
         field for field in decision_schema((30,))
-        if field.name not in ("threshold_pct", "model_wet", "model_onset")
+        if field.name not in (
+            "threshold_pct", "model_wet", "model_onset", "arrival_min",
+        )
     ])
     row = {**_base_row(), "p_rain_30": 0.7}
     old = pa.table(
@@ -732,6 +734,7 @@ def test_a_day_written_before_threshold_pct_reads_back_null(
     assert aligned.to_pylist()[0]["threshold_pct"] is None
     assert aligned.to_pylist()[0]["model_wet"] is None
     assert aligned.to_pylist()[0]["model_onset"] is None
+    assert aligned.to_pylist()[0]["arrival_min"] is None
 
     # 2. The report's own projected read, which pins the schema.
     rows = _read_decision_parquet(path)

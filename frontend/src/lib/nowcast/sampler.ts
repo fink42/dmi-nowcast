@@ -158,6 +158,20 @@ export interface PointForecast {
 	perLead: LeadProbability[];
 	/** Minutes until rain arrives; null when no rain within the horizon. */
 	etaMin: number | null;
+	/**
+	 * Minutes until rain as people should read it, from the served model's
+	 * percentages (see `arrival.ts`). Preferred over `etaMin` wherever it is
+	 * stated. Null or absent when it is not: the client-side sample before the
+	 * server's percentages arrive, a model without a 10-minute lead, or less
+	 * than 50 % within the hour.
+	 */
+	arrivalMin?: number | null;
+	/**
+	 * When the cycle behind the percentages was computed (ISO 8601, UTC) — the
+	 * instant `arrivalMin` counts from. The server can be a cycle ahead of the
+	 * grids the rest was sampled from, so it is not always `generatedAtUtc`.
+	 */
+	arrivalFromUtc?: string | null;
 	/** Ensemble-median rain rate at the ETA step (mm/h); null without an ETA. */
 	intensityMmH: number | null;
 	/**

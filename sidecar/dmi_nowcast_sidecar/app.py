@@ -109,6 +109,7 @@ from starlette.types import Scope
 
 from dataclasses import asdict
 
+from dmi_nowcast_core.arrival import point_arrival_min
 from dmi_nowcast_core.lightning import (
     EtaParams,
     LightningStrike,
@@ -806,6 +807,11 @@ def create_app(
             ),
             per_lead=per_lead,
             eta_min=sample.eta_min,
+            # Off the very list served above, so a client that computes it
+            # from ``per_lead`` gets this number.
+            arrival_min=point_arrival_min(
+                {lead.lead_min: lead.p_post for lead in per_lead},
+            ),
             intensity_mm_h=sample.intensity_mm_h,
             observed_mm_h=sample.observed_mm_h,
             # "postprocess" only when a number actually came out for this

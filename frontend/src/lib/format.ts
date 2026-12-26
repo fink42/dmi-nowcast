@@ -72,6 +72,8 @@ export function countdownEtaMin(
 export interface PointClock {
 	/** The forecast's ETA counted down to now; null when it has none. */
 	etaNow: number | null;
+	/** The model's arrival counted down to now; null when none is stated. */
+	arrivalNow: number | null;
 	/** Age of the radar image behind the forecast, in minutes; null when unknown. */
 	radarAgeMin: number | null;
 }
@@ -86,18 +88,33 @@ export interface PointClock {
  * would take up to a whole cycle off it, and the radar age would describe an
  * image the numbers were not read from. The manifest's stamps are only the
  * fallback for a forecast that carries none (an older sidecar's answer).
+ *
+ * The model's arrival counts from the cycle its percentages came from, which
+ * at a cycle change can be a newer one than the grids'.
  */
 export function pointClock(
-	forecast: Pick<PointForecast, 'etaMin' | 'radarTsUtc' | 'generatedAtUtc'> | null,
+	forecast: Pick<
+		PointForecast,
+		'etaMin' | 'arrivalMin' | 'arrivalFromUtc' | 'radarTsUtc' | 'generatedAtUtc'
+	> | null,
 	manifest: { generated_at_utc?: string; radar_ts_utc?: string } | null,
 	nowMs: number
 ): PointClock {
 	if (!forecast) {
-		return { etaNow: null, radarAgeMin: minutesSince(manifest?.radar_ts_utc, nowMs) };
+		return {
+			etaNow: null,
+			arrivalNow: null,
+			radarAgeMin: minutesSince(manifest?.radar_ts_utc, nowMs)
+		};
 	}
 	const generated = forecast.generatedAtUtc ?? manifest?.generated_at_utc;
 	return {
 		etaNow: countdownEtaMin(forecast.etaMin, generated, nowMs),
+		arrivalNow: countdownEtaMin(
+			forecast.arrivalMin ?? null,
+			forecast.arrivalFromUtc ?? generated,
+			nowMs
+		),
 		radarAgeMin:
 			minutesSince(forecast.radarTsUtc, nowMs) ?? minutesSince(manifest?.radar_ts_utc, nowMs)
 	};
@@ -219,27 +236,38 @@ export interface HeadlineDecision {
  * failed) leaves the series empty, and the decision falls back to the ETA rule
  * as it stood before any of this existed: absence of evidence is not evidence
  * of a dry sky.
+ *
+ * `arrivalNow` is the served model's arrival, counted down the same way. It
+ * has no say in whether it is raining now — that is decided on the field and
+ * the ensemble ETA exactly as without it — but where it is stated it replaces
+ * the ensemble's minutes, and it turns "no rain" into an arrival: the model
+ * puts rain within the hour at 50 % or more, and the bars under the headline
+ * say so. Once it has run out it names no future minute any more, and the rest
+ * of the rule answers, down to the field's next wet step.
  */
 export function headlineDecision(
 	etaNow: number | null,
 	series: readonly RainSample[],
-	nowMs: number
+	nowMs: number,
+	arrivalNow: number | null = null
 ): HeadlineDecision {
+	const arrival = arrivalNow !== null && arrivalNow > RAINING_NOW_MIN ? arrivalNow : null;
 	if (series.length === 0) {
 		// Legacy path: no field to read, so the ensemble is all there is.
-		if (etaNow === null) return { kind: 'no-rain', etaMin: null };
-		if (etaNow <= RAINING_NOW_MIN) return { kind: 'raining-now', etaMin: null };
-		return { kind: 'eta', etaMin: etaNow };
+		if (etaNow !== null && etaNow <= RAINING_NOW_MIN) return { kind: 'raining-now', etaMin: null };
+		const minutes = arrival ?? etaNow;
+		return minutes === null ? { kind: 'no-rain', etaMin: null } : { kind: 'eta', etaMin: minutes };
 	}
 
 	const rainNow = rainNowMmH(series, nowMs);
 	if (rainNow !== null && rainNow >= RAINING_NOW_MM_H) return { kind: 'raining-now', etaMin: null };
-	if (etaNow === null) return { kind: 'no-rain', etaMin: null };
-	if (etaNow > RAINING_NOW_MIN) return { kind: 'eta', etaMin: etaNow };
+	if (arrival !== null) return { kind: 'eta', etaMin: arrival };
+	if (etaNow === null && arrivalNow === null) return { kind: 'no-rain', etaMin: null };
+	if (etaNow !== null && etaNow > RAINING_NOW_MIN) return { kind: 'eta', etaMin: etaNow };
 
-	// The sticky first-arrival case: the ensemble says the rain arrived by
-	// now, the field for now says it is not here. Answer with the field's own
-	// next wet step, and if it has none, with no rain.
+	// The sticky first-arrival case: the ensemble (or the model's arrival)
+	// says the rain came by now, the field for now says it is not here. Answer
+	// with the field's own next wet step, and if it has none, with no rain.
 	const next = nextWetMinutes(series, nowMs);
 	return next === null ? { kind: 'no-rain', etaMin: null } : { kind: 'eta', etaMin: next };
 }
