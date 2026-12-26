@@ -4970,11 +4970,21 @@ def fit_postprocess(
 def serving_problem(model: PostprocessModel) -> str | None:
     """Why this model could not score a live row, or None when it can.
 
-    Two checks. The design the document describes must have exactly the
-    columns the model was fitted on, in that order. And the model must
-    answer for one made-up row at every lead, which catches whatever the
-    first does not.
+    Three checks. Every input the document names must be one this code can
+    produce: a missing column is scored as a missing value, so a model from
+    a newer version would otherwise load and answer with wrong numbers. The
+    design the document describes must have exactly the columns the model
+    was fitted on, in that order. And the model must answer for one made-up
+    row at every lead, which catches whatever the others do not.
     """
+    known = {name for name, _ in feature_columns(model.design_leads)}
+    known.update(DESIGN_SOURCE_COLUMNS)
+    unknown = [n for n in model.spec.extra_columns if n not in known]
+    if unknown:
+        return (
+            f"it needs {len(unknown)} input(s) this version does not "
+            f"produce: {unknown[:3]}"
+        )
     names = design_columns(model.design_leads, model.spec)
     if names != tuple(model.feature_names):
         extra = [n for n in names if n not in model.feature_names]

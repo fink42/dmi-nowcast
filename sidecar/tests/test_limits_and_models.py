@@ -542,6 +542,21 @@ class TestTheLoadCheck:
         invalid = [e for e in logs if e["event"] == "push_postprocess_model_invalid"]
         assert "was fitted on" in invalid[0]["reason"]
 
+    def test_a_model_with_inputs_from_a_newer_version_is_refused(
+        self, tmp_path: Path, no_gauges,
+    ) -> None:
+        # Renamed everywhere, so the document agrees with itself: only the
+        # name tells that nothing here fills the column.
+        name = no_gauges.spec.extra_columns[0]
+        text = no_gauges.dumps().replace(name, "rain_from_the_future")
+        path = tmp_path / "postprocess.json"
+        status, error, _ = install_file(
+            path, "calibration/postprocess.json", text.encode(), None,
+        )
+        assert status == "failed"
+        assert "does not produce: ['rain_from_the_future']" in error
+        assert not path.exists()
+
     def test_sync_refuses_it(self, tmp_path: Path, no_gauges) -> None:
         path = tmp_path / "postprocess.json"
         status, error, _ = install_file(
