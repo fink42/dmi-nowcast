@@ -1,5 +1,5 @@
 /** Outbound links, in one place so they cannot drift between pages. */
-export const GITHUB_URL = 'https://github.com/nsimonsen/dmi-nowcast';
+export const GITHUB_URL = 'https://github.com/fink42/dmi-nowcast';
 export const GITHUB_ISSUES_URL = `${GITHUB_URL}/issues`;
 export const DMI_OPEN_DATA_URL = 'https://opendatadocs.dmi.govcloud.dk/';
 export const DMI_URL = 'https://www.dmi.dk/';

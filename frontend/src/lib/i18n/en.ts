@@ -232,7 +232,7 @@ export const en: Catalog = {
 		qualityLink: 'See the numbers',
 		sourceTitle: 'Source code',
 		sourceBody: 'Everything — algorithm, service and this site — is openly available on GitHub.',
-		sourceLink: 'github.com/nsimonsen/dmi-nowcast'
+		sourceLink: 'github.com/fink42/dmi-nowcast'
 	},
 	quality: {
 		title: 'How good are we?',

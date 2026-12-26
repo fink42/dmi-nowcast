@@ -246,7 +246,7 @@ export const da = {
 		qualityLink: 'Se tallene',
 		sourceTitle: 'Kildekode',
 		sourceBody: 'Alt — algoritme, tjeneste og denne side — ligger frit tilgængeligt på GitHub.',
-		sourceLink: 'github.com/nsimonsen/dmi-nowcast'
+		sourceLink: 'github.com/fink42/dmi-nowcast'
 	},
 	/**
 	 * Kvalitetssiden. To sandheder ser hver sin ting — radaren, som dækker
