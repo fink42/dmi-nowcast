@@ -15,6 +15,11 @@ home:
 poll:
   interval_min: 5         # DMI publishes a new composite every ~5 min
   jitter_sec: 30          # ± jitter so we don't stampede on the minute boundary
+  # Run at the moments DMI publishes instead (the two values above are then
+  # unused). A new image is found after about 5 s on average, against half an
+  # interval or more. See PollConfig for the measurements behind the default
+  # publication_offsets_sec.
+  follow_publication: false
 
 dmi:
   base_url: https://opendataapi.dmi.dk/v1/radardata

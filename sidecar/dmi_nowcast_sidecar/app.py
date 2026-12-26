@@ -244,6 +244,10 @@ def create_app(
             engine,
             interval_min=config.poll.interval_min,
             jitter_sec=config.poll.jitter_sec,
+            publication_offsets_sec=(
+                config.poll.publication_offsets_sec
+                if config.poll.follow_publication else None
+            ),
             on_cycle_complete=lambda r: _on_cycle_complete(app, r),
             # Post-cycle hooks, in order: Web Push evaluation and fan-out
             # (Phase D), then the gauge scoreboard (Phase F) — the

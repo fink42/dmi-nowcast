@@ -29,6 +29,8 @@ poll:
   # makes a poll that finds nothing new nearly free (one list call).
   interval_min: 2
   jitter_sec: 30          # ± jitter so the two instances don't fire together
+  # true: run at the moments DMI publishes instead of every interval_min.
+  follow_publication: false
 
 dmi:
   base_url: https://opendataapi.dmi.dk/v1/radardata

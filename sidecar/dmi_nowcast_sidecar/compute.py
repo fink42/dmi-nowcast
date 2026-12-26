@@ -886,6 +886,11 @@ class CycleEngine:
         )
         self._reload_national_curves()
 
+    @property
+    def newest_frame_ts(self) -> datetime | None:
+        """Image time of the newest radar image computed (None before one)."""
+        return self._last_frame_ts
+
     async def run_cycle(self) -> CycleResult:
         """Execute one cycle. Network in this coroutine; compute in a thread."""
         t0 = time.perf_counter()

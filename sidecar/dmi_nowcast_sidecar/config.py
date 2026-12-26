@@ -55,8 +55,32 @@ class HomeConfig(BaseModel):
 
 
 class PollConfig(BaseModel):
+    """When the radar cycle runs.
+
+    ``interval_min`` ± ``jitter_sec`` is the plain cadence. With
+    ``follow_publication`` the cycle instead runs at ``publication_offsets_sec``
+    past every whole ten minutes (UTC), the moments DMI is known to publish.
+
+    Measured on 8,195 full-range images over 57 days, July to December
+    2026: a quarter appear 12:01-12:30 after image time and nearly all the
+    rest 13:03-13:40, so the publication second sits at 2:0x or 3:0x past
+    a ten-minute mark. Against those images the default offsets find a new
+    one after 5 s on average (median 2 s), a 2 min ± 30 s interval after 69 s.
+
+    A run is skipped while the image already in service is the newest that
+    can exist; the last offset always runs, so ``state.json`` keeps a fresh
+    clock and an unusual publication is still found within ten minutes.
+    """
+
     interval_min: Annotated[int, Field(ge=1, le=60)] = 5
     jitter_sec: Annotated[int, Field(ge=0, le=120)] = 30
+    follow_publication: bool = False
+    publication_offsets_sec: list[Annotated[int, Field(ge=0, lt=600)]] = Field(
+        default_factory=lambda: [
+            125, 131, 186, 191, 197, 205, 215, 230, 300, 420, 540,
+        ],
+        min_length=1,
+    )
 
 
 class DmiConfig(BaseModel):
