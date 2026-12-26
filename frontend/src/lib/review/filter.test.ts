@@ -38,7 +38,7 @@ const annotation = (eventId: string, extra: Partial<Annotation> = {}): Annotatio
 	dual_truth: rows.find((r) => r.event_id === eventId)?.dual_truth ?? null,
 	season: rows.find((r) => r.event_id === eventId)?.season ?? '',
 	region: rows.find((r) => r.event_id === eventId)?.region ?? '',
-	reviewer: 'nsimonsen',
+	reviewer: 'reviewer-a',
 	verdict: null,
 	tags: [],
 	vocab_version: 1,

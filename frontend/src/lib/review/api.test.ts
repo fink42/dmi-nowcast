@@ -68,7 +68,7 @@ const ROW = {
 	note: 'column-max over a dry gauge',
 	cursor_utc: '2026-06-12T13:45:00Z',
 	review_seq: 7,
-	reviewer: 'nsimonsen',
+	reviewer: 'reviewer-a',
 	created_utc: '2026-09-15T10:00:00Z',
 	updated_utc: '2026-09-15T10:04:00Z',
 	revision: 3
@@ -132,7 +132,7 @@ describe('fetchAnnotations', () => {
 		expect(result.value).toHaveLength(1);
 		expect(result.value[0].verdict).toBe('metric_artefact');
 		expect(result.value[0].station_id).toBe('06126');
-		expect(result.value[0].reviewer).toBe('nsimonsen');
+		expect(result.value[0].reviewer).toBe('reviewer-a');
 		expect(result.value[0].revision).toBe(3);
 	});
 

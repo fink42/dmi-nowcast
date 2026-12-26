@@ -186,7 +186,7 @@ const saved = (extra: Partial<Annotation> = {}): Annotation => ({
 	dual_truth: 'radar_wet_gauge_dry',
 	season: 'summer',
 	region: 'Funen',
-	reviewer: 'nsimonsen',
+	reviewer: 'reviewer-a',
 	verdict: 'real_failure',
 	tags: ['fa_cell_died', 'interesting'],
 	vocab_version: 1,
